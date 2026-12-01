@@ -1,0 +1,346 @@
+--- orig_train.py	2026-11-29 15:18:39.811906000 -0500
++++ train.py	2026-11-29 22:39:36.912048000 -0500
+@@ -13,13 +13,15 @@
+ from collections import defaultdict
+ from itertools import accumulate
+ from pathlib import Path
++import argparse
+ import gc
++import numpy as np
+ 
+ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+ import torch
+ 
+ torch.empty(
+-    1, device=f"cuda:{os.environ['LOCAL_RANK']}", requires_grad=True
++    1, device=f"cuda:{os.environ.get('LOCAL_RANK', 0)}", requires_grad=True
+ ).backward()  # prevents a bug on some systems
+ import torch._dynamo as dynamo
+ import torch.distributed as dist
+@@ -30,6 +32,8 @@
+ import triton.language as tl
+ from kernels import get_kernel
+ from torch import Tensor, nn
++from nanotb import clock  # nanotb port change (3): the judge's training clock
++import nanotb_common as NC  # nanotb port changes (1), (2), (4): nanotb data files, vocab, checkpoint saving
+ 
+ dynamo.config.recompile_limit = 64
+ 
+@@ -959,6 +963,7 @@
+         self.angular_freq = angular_freq
+         # start with 0.1, inspired by 0.12 from @leloykun and learnable scalars used by @brendanh0gan https://x.com/hi_tysam/status/1879693583898591283
+         self.attn_scale = 0.1
++        self.apply(3, 256)  # nanotb 32K lock: fix YaRN at 32,768 tokens (256 * 128) from step 0
+ 
+     def apply(self, old_window: int, new_window: int, alpha: int=1, beta: int=32):
+         rotations = args.block_size * old_window * self.angular_freq / (2 * torch.pi)
+@@ -995,7 +1000,7 @@
+     attn_gate_w: torch.Tensor
+     ve_gate_w: torch.Tensor
+ 
+-flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
++flash_attn_interface = get_kernel("kernels-community/flash-attn3", version=1).flash_attn_interface  # nanotb compat: kernels 0.19 needs a version; cached for torch 2.10 (offline nodes)
+ 
+ class CausalSelfAttention(nn.Module):
+     def __init__(self, dim: int, head_dim: int, num_heads: int, layer_idx: int):
+@@ -1208,7 +1213,7 @@
+         long_bm = ws_long * args.block_size
+         bm_sizes = [short_bm, short_bm, short_bm, long_bm, short_bm, short_bm, None, short_bm, short_bm, short_bm, long_bm]
+         assert len(bm_sizes) == self.num_layers
+-        key_offset = [b==long_bm for b in bm_sizes] # apply partial key offset to long windows
++        key_offset = [i in (3, 10) for i in range(self.num_layers)]  # nanotb 32K lock: keep partial key offset on the recipe's long-window layers (3, 10)
+ 
+         # weight-tied: use lm_head.weight for embedding lookup (or separate embed after split)
+         if self.split_embed:
+@@ -1300,7 +1305,93 @@
+         assert nbytes == 2 * num_tokens, "number of tokens read does not match header"
+     return tokens
+ 
+-BOS_ID = 50256
++BOS_ID = NC.BOS  # nanotb port change (1): Marin BOS 128000
++
++
++def _nanotb_data_generator(split_dir: str, num_tokens: int, max_seq_len: int, grad_accum_steps: int = 1, align_to_bos: bool = True):
++    # nanotb: BOS-aligned batching over <=32K session chunks (matching BOSFinder) when align_to_bos=True
++    rank = dist.get_rank() if dist.is_initialized() else 0
++    world_size = dist.get_world_size() if dist.is_initialized() else 1
++    assert num_tokens % (world_size * grad_accum_steps) == 0, "Batch size must be divisible by world size"
++    num_tokens = num_tokens // grad_accum_steps
++
++    split_dir = os.path.normpath(split_dir)
++    data_dir, split_name = os.path.dirname(split_dir), os.path.basename(split_dir)
++    tokens = NC.load_tokens(data_dir, split_name)
++    seq_cap = max_seq_len if max_seq_len > 0 else NC.CONTEXT_32K
++    chunks = NC.load_chunk_offsets(data_dir, split_name, seq_cap)
++    chunks = chunks[chunks[:, 1] > chunks[:, 0]]
++    n_chunks = len(chunks)
++    chunk_starts = chunks[:, 0]
++    n_total = len(tokens)
++    idx = 0
++    pos = 0
++
++    while True:
++        num_tokens_local = num_tokens // world_size
++        seq_cap = max_seq_len if max_seq_len > 0 else NC.CONTEXT_32K
++        if align_to_bos:
++            starts = [[] for _ in range(world_size)]
++            ends = [[] for _ in range(world_size)]
++            for r in range(world_size):
++                cur_len = 0
++                while cur_len <= num_tokens_local:
++                    if idx >= n_chunks:  # nanotb: wrap around on epoch boundary
++                        idx = 0
++                    cur = int(chunks[idx, 0])
++                    c_end = min(int(chunks[idx, 1]), n_total)
++                    if cur >= n_total or c_end <= cur:
++                        idx += 1
++                        continue
++                    rem = num_tokens_local + 1 - cur_len
++                    end = min(c_end, cur + seq_cap, cur + rem)
++                    starts[r].append(cur)
++                    ends[r].append(end)
++                    cur_len += end - cur
++                    idx += 1
++            r_starts = starts[rank]
++            r_ends = ends[rank]
++            buf = torch.from_numpy(np.concatenate([np.asarray(tokens[i:j], dtype=np.int64) for i, j in zip(r_starts, r_ends)]))
++            _inputs = buf[:-1].to(dtype=torch.int32)
++            _targets = buf[1:].to(dtype=torch.int64)
++            r_ends[-1] -= 1
++            lens = np.asarray(r_ends, dtype=np.int32) - np.asarray(r_starts, dtype=np.int32)
++            cum_lengths = np.cumsum(lens[lens > 0], dtype=np.int32)
++            max_num_docs = next_multiple_of_n(max(num_tokens_local // 300, len(cum_lengths) + 1), n=128)
++            _cum_lengths = torch.full((max_num_docs,), num_tokens_local, dtype=torch.int32)
++            _cum_lengths[0] = 0
++            _cum_lengths[1 : len(cum_lengths) + 1] = torch.from_numpy(cum_lengths)
++        else:
++            if pos + num_tokens + 1 > n_total:  # nanotb: wrap around on epoch boundary
++                pos = 0
++            a = pos + rank * num_tokens_local
++            b = a + num_tokens_local
++            buf = torch.from_numpy(np.asarray(tokens[a : b + 1], dtype=np.int64))
++            _inputs = buf[:-1].to(dtype=torch.int32)
++            _targets = buf[1:].to(dtype=torch.int64)
++            lo = int(np.searchsorted(chunk_starts, a, side="right"))
++            hi = int(np.searchsorted(chunk_starts, b, side="left"))
++            bounds = chunk_starts[lo:hi] - a
++            if num_tokens_local > seq_cap:
++                bounds = np.union1d(bounds, np.arange(seq_cap, num_tokens_local, seq_cap, dtype=np.int64))
++            pos += num_tokens
++            max_num_docs = next_multiple_of_n(max(num_tokens_local // 300, len(bounds) + 1), n=128)
++            _cum_lengths = torch.full((max_num_docs,), num_tokens_local, dtype=torch.int32)
++            _cum_lengths[0] = 0
++            if len(bounds) > 0:
++                _cum_lengths[1 : len(bounds) + 1] = torch.from_numpy(bounds.astype(np.int32))
++
++        new_params = yield (
++            _inputs.to(device="cuda", dtype=torch.int32, non_blocking=True),
++            _targets.to(device="cuda", dtype=torch.int64, non_blocking=True),
++            _cum_lengths.to(device="cuda", dtype=torch.int32, non_blocking=True),
++        )
++        if new_params is not None:
++            new_num_tokens, new_max_seq_len, new_grad_accum_steps = new_params
++            assert new_num_tokens % (world_size * new_grad_accum_steps) == 0, "Num tokens must be divisible by world size"
++            num_tokens = new_num_tokens // new_grad_accum_steps
++            max_seq_len = new_max_seq_len
++            grad_accum_steps = new_grad_accum_steps
+ 
+ class BOSFinder:
+     # Helper for getting sequences that start at the beginning of documents by @varunneal based on work by @classiclarryd
+@@ -1390,6 +1481,9 @@
+         return self.data
+ 
+ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, grad_accum_steps: int = 1, align_to_bos: bool = True):
++    if os.path.isdir(filename_pattern):  # nanotb port change (1): stream nanotb tokens.bin + 32K session chunks
++        yield from _nanotb_data_generator(filename_pattern, num_tokens, max_seq_len, grad_accum_steps, align_to_bos)
++        return
+     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
+     rank = dist.get_rank() if dist.is_initialized() else 0
+     world_size = dist.get_world_size() if dist.is_initialized() else 1
+@@ -1475,14 +1569,13 @@
+     return args.train_bs_schedule[bs_idx]
+ 
+ def get_ws(step: int):
+-    # set short window size to half of long window size
+-    # Higher ws on "extension" steps
++    # nanotb 32K lock: both short and long windows are fixed at 32,768 (256 * 128)
+     if step >= args.num_scheduled_iterations:
+-        return args.ws_final // 2, args.ws_final
++        return args.ws_final, args.ws_final
+     x = step / args.num_scheduled_iterations
+     assert 0 <= x < 1
+     ws_idx = int(len(args.ws_schedule) * x)
+-    return args.ws_schedule[ws_idx] // 2, args.ws_schedule[ws_idx]
++    return args.ws_schedule[ws_idx], args.ws_schedule[ws_idx]
+ 
+ # learning rate schedule: tied to batch size schedule, with cooldown at the end.
+ def get_lr(step: int):
+@@ -1606,11 +1699,17 @@
+     def get_transition_steps(self):
+         transition_steps = []
+         ws_short, ws_long = get_ws(0)
++        bs = get_bs(0)
++        mtp_len = len(self.mtp_weights_schedule[0])
+         for step in range(1, args.num_iterations):
+             ws_short, new_ws_long = get_ws(step)
+-            if new_ws_long != ws_long:
++            new_bs = get_bs(step)
++            new_mtp_len = len(self.mtp_weights_schedule[step])
++            if new_ws_long != ws_long or new_bs != bs or new_mtp_len != mtp_len or step == args.num_scheduled_iterations:
+                 transition_steps.append(step)
+                 ws_long = new_ws_long
++                bs = new_bs
++                mtp_len = new_mtp_len
+         return transition_steps
+ 
+     def advance_schedule(self, step: int):
+@@ -1681,11 +1780,11 @@
+     train_files: str = "data/fineweb10B/fineweb_train_*.bin" # input .bin to train on
+     val_files: str = "data/fineweb10B/fineweb_val_*.bin" # input .bin to eval validation loss on
+     val_tokens: int = 10485760 # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
+-    # batch sizes
+-    train_bs_schedule: tuple = (8 * 2048 * 8, 16 * 2048 * 8, 24 * 2048 * 8)
+-    train_bs_extension: int = 24 * 2048 * 8
+-    train_max_seq_len: int = 128 * 16
+-    val_batch_size: int = 4 * 64 * 1024 * 8
++    # batch sizes (nanotb 32K lock: (0.5, 1.0, 1.5)x 32K/GPU -> (1, 1, 2)x 32,768/GPU)
++    train_bs_schedule: tuple = (1 * 32768 * 8, 1 * 32768 * 8, 2 * 32768 * 8)
++    train_bs_extension: int = 2 * 32768 * 8
++    train_max_seq_len: int = 32768  # nanotb 32K lock: 32,768 tokens per sequence
++    val_batch_size: int = 32768 * 8  # nanotb 32K lock: 1x 32,768/GPU (avoids 67 GiB eval logit OOM at V=128256)
+     # optimization
+     num_scheduled_iterations: int = 1800  # number of steps to complete lr and ws schedule
+     num_extension_iterations: int = 40  # number of steps to continue training at final lr and ws
+@@ -1698,15 +1797,18 @@
+     save_checkpoint: bool = False
+     # attention masking
+     block_size: int = 128
+-    ws_schedule: tuple = (3, 7, 11)
+-    ws_final: int = 13 # increase final validation ws, used for YaRN extension and short window size @classiclarryd
+-    ws_validate_post_yarn_ext: int = 20 # extend long windows out even further after applying YaRN
++    ws_schedule: tuple = (256, 256, 256)  # nanotb 32K lock: 256 * 128 = 32,768 fixed from step 0
++    ws_final: int = 256  # nanotb 32K lock: 32,768
++    ws_validate_post_yarn_ext: int = 256  # nanotb 32K lock: 32,768
+ 
+ args = Hyperparameters()
+-
+-data_path = os.environ.get("DATA_PATH", ".")
+-args.train_files = os.path.join(data_path, args.train_files)
+-args.val_files = os.path.join(data_path, args.val_files)
++_ap = argparse.ArgumentParser()
++_ap.add_argument("--data", required=True)
++_ap.add_argument("--out", required=True)
++_ap.add_argument("--seed", type=int, default=0)
++_nt = _ap.parse_args()
++args.train_files = os.path.join(_nt.data, "train")
++args.val_files = os.path.join(_nt.data, "dev")
+ 
+ # torchrun sets these env variables
+ rank = int(os.environ["RANK"])
+@@ -1719,6 +1821,10 @@
+ dist.init_process_group(backend="nccl", device_id=device)
+ dist.barrier()
+ master_process = (rank == 0) # this process will do logging, checkpointing etc.
++clock.init(_nt.out)  # nanotb port change (3): init clock after process group
++if _nt.seed != 0:
++    torch.manual_seed(_nt.seed)
++    torch.cuda.manual_seed_all(_nt.seed)
+ 
+ # begin logging
+ logfile = None
+@@ -1749,12 +1855,12 @@
+ print0("="*100)
+ 
+ model: nn.Module = GPT(
+-    vocab_size=50257,
++    vocab_size=NC.VOCAB,  # nanotb port change (2): Marin vocab 128256 (already a multiple of 128)
+     num_layers=11,
+     num_heads=6,
+     head_dim=128,
+     model_dim=768,
+-    max_seq_len=args.val_batch_size // (grad_accum_steps * world_size)
++    max_seq_len=max(*args.train_bs_schedule, args.train_bs_extension, args.val_batch_size) // (grad_accum_steps * world_size)
+ ).cuda()
+ for m in model.modules():
+     if isinstance(m, (nn.Embedding, nn.Linear)):
+@@ -1816,6 +1922,7 @@
+ t0 = time.perf_counter()
+ # begin training
+ train_steps = args.num_iterations
++_train_curve = []
+ for step in range(train_steps + 1):
+     last_step = (step == train_steps)
+     training_manager.advance_schedule(step)
+@@ -1845,26 +1952,67 @@
+         t0 = time.perf_counter()
+ 
+     if last_step:
+-        if master_process and args.save_checkpoint:
+-            log = dict(step=step, code=code, model=model.state_dict(), optimizers=[opt.state_dict() for opt in optimizers])
+-            os.makedirs(f"logs/{run_id}", exist_ok=True)
+-            torch.save(log, f"logs/{run_id}/state_step{step:06d}.pt")
++        if master_process:
++            # nanotb port change (4): save final weights to --out
++            raw_m = getattr(model, "_orig_mod", model)
++            NC.save_ckpt(
++                _nt.out,
++                NC.strip_prefix(model.state_dict()),
++                dict(
++                    gpt_config=dict(
++                        vocab_size=NC.VOCAB,
++                        num_layers=11,
++                        num_heads=6,
++                        head_dim=128,
++                        model_dim=768,
++                        max_seq_len=32768,
++                        world_size=world_size,
++                    ),
++                    split_embed=bool(raw_m.split_embed),
++                    steps=clock.steps(),
++                    train_seconds=clock.total(),
++                ),
++                NC.data_tokenizer(_nt.data),
++            )
+         # the last step only has the validation loop, so break to avoid training
+         break
+ 
+     # --------------- TRAINING SECTION -----------------
++    clock.start()
++    _micro_losses = []
++    _micro_tokens = []
+     for idx in range(grad_accum_steps):
+         # enable gradient sync for the DistAdam optimizers on the last iteration before we step them
+         if idx == grad_accum_steps - 1:
+             training_manager.activate_hooks(step)
+         send_args = training_manager.train_loader_send_args
+         inputs, targets, cum_seqlens = train_loader.send(send_args)
+-        (model(inputs, targets, cum_seqlens, training_manager.get_forward_args()) / grad_accum_steps).backward()
++        _loss = model(inputs, targets, cum_seqlens, training_manager.get_forward_args())
++        _micro_losses.append(_loss.detach())
++        _micro_tokens.append(targets.numel())
++        (_loss / grad_accum_steps).backward()
+     training_manager.step_optimizers(step)
++    go = clock.stop()
++    _mtp_w = training_manager.mtp_weights.float()
++    _mtp_k = torch.arange(_mtp_w.numel(), device=_mtp_w.device, dtype=torch.float32)
++    _eff_toks = sum(((_t - _mtp_k) * _mtp_w).sum() for _t in _micro_tokens)
++    _train_curve.append((clock.steps(), clock.total(), torch.stack(_micro_losses).float().sum() / _eff_toks))
+ 
+     # logging
+     approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
+     print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
++    if not go:
++        train_steps = step + 1
++
++if _train_curve:  # nanotb training-loss log: average nats/token across ranks and write <out>/train_curve.jsonl
++    _curve_losses = torch.stack([_l.float() for _, _, _l in _train_curve])
++    dist.all_reduce(_curve_losses, op=dist.ReduceOp.AVG)
++    if master_process:
++        _curve_path = os.path.join(_nt.out, "train_curve.jsonl")
++        if os.path.exists(_curve_path):
++            os.remove(_curve_path)
++        for (_s, _ts, _), _l in zip(_train_curve, _curve_losses.tolist()):
++            NC.log_train_point(_nt.out, _s, _l, _ts)
+ 
+ print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
+        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)

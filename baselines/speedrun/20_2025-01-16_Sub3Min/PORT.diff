@@ -1,0 +1,184 @@
+--- orig_train.py	2026-11-29 16:19:59.813451918 -0500
++++ train.py	2026-11-29 17:35:57.018335000 -0500
+@@ -7,6 +7,11 @@
+ from dataclasses import dataclass
+ from functools import lru_cache
+ from pathlib import Path
++import argparse
++import itertools
++import numpy as np
++from nanotb import clock  # nanotb port change (3): the judge's training clock
++import nanotb_common as NC  # nanotb port changes (1), (4): nanotb data files, checkpoint saving
+ 
+ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+ import torch
+@@ -80,7 +85,8 @@
+ 
+ @mm_backward_op.register_fake
+ def _(g: Tensor, x_f8: Tensor, w_f8: Tensor, *_):
+-    return x_f8.to(torch.bfloat16), w_f8.to(torch.float32)
++    # nanotb compat (6): match transposed grad_w stride for PyTorch >= 2.8 custom_op check (modded-nanogpt 587b45f)
++    return x_f8.to(torch.bfloat16), w_f8.T.contiguous().T.to(torch.float32)
+ 
+ def backward(ctx, grad_out: Tensor, *_):
+     x_f8, w_f8 = ctx.saved_tensors
+@@ -354,7 +360,7 @@
+         assert input_seq.ndim == 1
+         assert len(input_seq) % BLOCK_SIZE == 0
+         NUM_BLOCKS = len(input_seq) // BLOCK_SIZE
+-        docs = (input_seq == 50256).cumsum(0)
++        docs = (input_seq == NC.BOS).cumsum(0)  # nanotb port change (1): sessions start with BOS 128000
+         docs_low = docs.view(-1, BLOCK_SIZE)[:, 0].contiguous()
+         docs_high = docs.view(-1, BLOCK_SIZE)[:, -1].contiguous()
+ 
+@@ -389,7 +395,9 @@
+                     BLOCK_SIZE=BLOCK_SIZE,
+                     mask_mod=document_causal,
+                 )
+-            return build_bm(sliding_window_num_blocks), build_bm(sliding_window_num_blocks // 2)
++            # nanotb 32K lock (8): both long and short attention windows are fixed at 32,768 tokens (256 blocks)
++            bm = build_bm(sliding_window_num_blocks)
++            return bm, bm
+ 
+         # Long-short SWA block masks by @leloykun & @YouJiacheng, adapated from suggestion by @Grad62304977, following Gemma 2 paper
+         long_bm, short_bm = create_doc_swc_block_masks(sliding_window_num_blocks)
+@@ -423,6 +431,8 @@
+ # Our own simple Distributed Data Loader
+ 
+ def _load_data_shard(file: Path):
++    if file.is_dir():  # nanotb port change (1): memory-mapped tokens.bin (uint32 Marin ids) of the split
++        return NC.load_tokens(str(file.parent), file.name)
+     header = torch.from_file(f"{file}", False, 256, dtype=torch.int32) # header is 256 int32
+     assert header[0] == 20240520, "magic number mismatch in the data .bin file"
+     assert header[1] == 1, "unsupported version"
+@@ -435,15 +445,18 @@
+     return tokens
+ 
+ def distributed_data_generator(filename_pattern: str, batch_size: int, rank : int, world_size : int):
+-    files = sorted(Path.cwd().glob(filename_pattern))
++    files = [Path(filename_pattern)] if os.path.isdir(filename_pattern) else sorted(Path.cwd().glob(filename_pattern))
+     assert batch_size % world_size == 0
+     local_batch_size = batch_size // world_size
+-    file_iter = iter(files) # use itertools.cycle(files) instead if you want to do multi-epoch training
++    file_iter = itertools.cycle(files)  # nanotb port change (7): safe wrap-around over single split shard
+     tokens, pos = _load_data_shard(next(file_iter)), 0
+     while True:
+         if pos + batch_size + 1 >= len(tokens):
+             tokens, pos = _load_data_shard(next(file_iter)), 0
+-        buf = tokens[pos + rank * local_batch_size:][:local_batch_size + 1]
++        start = pos + rank * local_batch_size
++        buf = tokens[start : start + local_batch_size + 1]
++        if isinstance(buf, np.ndarray):
++            buf = torch.from_numpy(np.asarray(buf, dtype=np.int64))
+         inputs = buf[:-1].to(device="cuda", dtype=torch.int32, non_blocking=True) # no sync on host side;
+         targets = buf[1:].to(device="cuda", dtype=torch.int64, non_blocking=True) # H2D in another stream isn"t helpful.
+         pos += batch_size
+@@ -465,9 +478,17 @@
+     # evaluation and logging
+     val_loss_every = 125 # every how many steps to evaluate val loss? 0 for only at the end
+     # implementation
+-    seq_len = 64*1024 # FlexAttention sequence length
++    seq_len = 32*1024 # nanotb 32K lock: FlexAttention sequence length (was 64*1024; batch_size = 8*64*1024 stays 524,288)
+     save_checkpoint = False
+ args = Hyperparameters()
++# nanotb port change (1): the judge passes --data/--out/--seed
++_ap = argparse.ArgumentParser()
++_ap.add_argument("--data", required=True)
++_ap.add_argument("--out", required=True)
++_ap.add_argument("--seed", type=int, default=0)  # accepted for the judge; unused (the record is unseeded)
++_nt = _ap.parse_args()
++args.train_files = os.path.join(_nt.data, "train")
++args.val_files = os.path.join(_nt.data, "dev")  # validation on Flash dev tokens; trains nothing
+ 
+ # torchrun sets these env variables
+ rank = int(os.environ["RANK"])
+@@ -478,6 +499,7 @@
+ dist.init_process_group(backend="nccl", device_id=device)
+ dist.barrier()
+ master_process = (rank == 0) # this process will do logging, checkpointing etc.
++clock.init(_nt.out)  # nanotb: after init_process_group, so the clock header records the world size
+ 
+ # begin logging
+ logfile = None
+@@ -508,7 +530,7 @@
+ # load data
+ train_loader = distributed_data_generator(args.train_files, args.batch_size, rank, world_size)
+ 
+-model = GPT(vocab_size=50257, num_layers=12, num_heads=6, model_dim=768).cuda()
++model = GPT(vocab_size=NC.VOCAB, num_layers=12, num_heads=6, model_dim=768).cuda()  # nanotb port change (2)
+ for m in model.modules():
+     if isinstance(m, nn.Embedding):
+         m.bfloat16()
+@@ -547,6 +569,8 @@
+ t0 = time.perf_counter()
+ # begin training
+ train_steps = args.num_iterations
++_curve_losses = []  # nanotb training-loss log (9): keep per-step GPU loss tensors out of the clock
++_curve_steps = []
+ for step in range(train_steps + 1):
+     last_step = (step == train_steps)
+     # This effectively ignores timing first 10 steps, which are slower for weird reasons.
+@@ -557,9 +581,8 @@
+         t0 = time.perf_counter()
+     timed_steps = float("nan") if step <= 11 else (step - 10) + 1 # <= 11 to avoid bug in val
+ 
+-    # Linearly increase the block-wise sliding window size over training 128 -> 1792:
+-    # increase by @fernbear.bsky.social; block-wise by @YouJiacheng
+-    window_size = next_multiple_of_n(1728 * step / train_steps, n=128)
++    # nanotb 32K lock (8): attention window fixed at 32,768 tokens (256 blocks) from step 0 (no window warmup)
++    window_size = args.seq_len
+     # --------------- VALIDATION SECTION -----------------
+     if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
+         # stop the clock
+@@ -585,17 +608,30 @@
+         t0 = time.perf_counter()
+ 
+     if last_step:
+-        if master_process and args.save_checkpoint:
+-            log = dict(step=step, code=code, model=model.state_dict(), optimizers=[opt.state_dict() for opt in optimizers])
+-            os.makedirs(f"logs/{run_id}", exist_ok=True)
+-            torch.save(log, f"logs/{run_id}/state_step{step:06d}.pt")
++        if _curve_losses:  # nanotb training-loss log (9): average per-step loss across ranks and write train_curve.jsonl
++            _curve_vec = torch.stack([x.float() for x in _curve_losses])
++            dist.all_reduce(_curve_vec, op=dist.ReduceOp.AVG)
++            if master_process:
++                for (_cs, _ct), _cl in zip(_curve_steps, _curve_vec.cpu().tolist()):
++                    NC.log_train_point(_nt.out, _cs, _cl, train_seconds=_ct)
++        if master_process:  # nanotb port change (4): save the final weights to --out
++            NC.save_ckpt(_nt.out, NC.strip_prefix(model.state_dict()),
++                         dict(gpt_config=dict(vocab_size=NC.VOCAB, num_layers=12, num_heads=6, model_dim=768),
++                              steps=clock.steps(), train_seconds=clock.total()), NC.data_tokenizer(_nt.data))
+         # the last step only has the validation loop, so break to avoid training
+         break
+ 
+     # --------------- TRAINING SECTION BEGIN -----------------
++    clock.start()
+     inputs, targets = next(train_loader)
+-    for input_seq, target_seq in zip(inputs.split(args.seq_len), targets.split(args.seq_len)):
+-        model(input_seq, target_seq, sw_num_blks(window_size)).backward()
++    micro_inputs = inputs.split(args.seq_len)
++    micro_targets = targets.split(args.seq_len)
++    n_micro = len(micro_inputs)
++    step_loss = None
++    for input_seq, target_seq in zip(micro_inputs, micro_targets):
++        micro_loss = model(input_seq, target_seq, sw_num_blks(window_size)) / n_micro
++        step_loss = micro_loss.detach() if step_loss is None else step_loss + micro_loss.detach()
++        micro_loss.backward()
+     for param in model.parameters():
+         dist.all_reduce(param.grad, op=dist.ReduceOp.AVG)
+     # momentum warmup for Muon
+@@ -608,9 +644,14 @@
+         sched.step()
+     # null the gradients
+     model.zero_grad(set_to_none=True)
++    go = clock.stop()
++    _curve_losses.append(step_loss)
++    _curve_steps.append((clock.steps(), clock.total()))
+     # logging
+     approx_time = training_time_ms + 1000 * (time.perf_counter() - t0)
+     print0(f"step:{step+1}/{train_steps} train_time:{approx_time:.0f}ms step_avg:{approx_time/timed_steps:.2f}ms", console=True)
++    if not go:  # nanotb clock budget spent
++        train_steps = step + 1  # run last_step validation and save on next iteration
+ 
+ print0(
+     f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "

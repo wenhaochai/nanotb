@@ -1,0 +1,633 @@
+--- orig_train.py	2026-11-29 16:21:20.412443000 -0500
++++ train.py	2026-11-30 13:34:09.081824000 -0500
+@@ -18,7 +18,8 @@
+ import time
+ import uuid
+ from dataclasses import dataclass
+-from itertools import accumulate, pairwise
++from concurrent.futures import ThreadPoolExecutor
++from itertools import accumulate, cycle, pairwise
+ from pathlib import Path
+ import gc
+ 
+@@ -26,7 +27,18 @@
+ import torch
+ import triton
+ import numpy as np
+-import tiktoken
++
++# -----------------------------------------------------------------------------
++# nanotb port (1)(3)(4): the judge runs `torchrun ... train.py --data D --out O --seed S`.
++import argparse as _argparse
++from nanotb import clock
++from nanotb_common import (VOCAB, BOS, CONTEXT_32K, chunk_offsets, data_tokenizer, load_offsets,
++                           log_train_point, save_ckpt, strip_prefix)
++_nt_ap = _argparse.ArgumentParser()
++_nt_ap.add_argument("--data", required=True)
++_nt_ap.add_argument("--out", required=True)
++_nt_ap.add_argument("--seed", type=int, default=0)
++NANOTB_ARGS, _ = _nt_ap.parse_known_args()
+ 
+ torch.empty(
+     1, device=f"cuda:{os.environ['LOCAL_RANK']}", requires_grad=True
+@@ -79,10 +91,13 @@
+ device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+ torch.cuda.set_device(device)
+ dist.init_process_group(backend="cuda:nccl,cpu:gloo", device_id=device)
++clock.init(NANOTB_ARGS.out)  # nanotb port (3): after init_process_group so clock.jsonl records world_size 8
+ dist.barrier()
+ master_process = (rank == 0) # this process will do logging, checkpointing etc.
+-if train_seed := os.environ.get("TRAIN_SEED"):
+-    torch.manual_seed(int(train_seed))
++_train_seed = int(os.environ.get("TRAIN_SEED", "0")) or NANOTB_ARGS.seed
++if _train_seed:
++    torch.manual_seed(_train_seed)
++    torch.cuda.manual_seed_all(_train_seed)
+ 
+ # -----------------------------------------------------------------------------
+ # Custom operators: FP8 matmul by @YouJiacheng
+@@ -1051,6 +1066,7 @@
+         self.angular_freq = angular_freq
+         # start with 0.1, inspired by 0.12 from @leloykun and learnable scalars used by @brendanh0gan https://x.com/hi_tysam/status/1879693583898591283
+         self.attn_scale = self.base_attn_scale
++        self.apply(3 * 128, CONTEXT_32K)  # nanotb 32K lock: fix YaRN at 32,768 tokens from step 0 (keeping base 1024 and dims)
+ 
+     def apply(self, old_window: int, new_window: int, alpha: int=1, beta: int=32):
+         rotations = old_window * self.angular_freq / (2 * torch.pi)
+@@ -1160,6 +1176,7 @@
+                 v = v + aux_v.view_as(v)
+             seqlens = 2 * seqlens
+             max_len = 2 * max_len
++            bm_size = 2 * bm_size  # nanotb 32K lock: paired stream doubles positions per token
+ 
+         # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
+         y = flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
+@@ -1199,22 +1216,28 @@
+ def next_multiple_of_n(v: float | int, *, n: int):
+     return math.ceil(v / n) * n
+ 
+-# Preload (download + parse) the GPT-2 tokenizer at import, outside the timed region.
+-# build_prefix_table then only pays the table construction itself.
+-tiktoken.get_encoding("gpt2")
++# nanotb port (2): preload + parse Marin tokenizer.json at import, outside the timed region.
++def _marin_byte_to_id():
++    import json as _json
++    with open(data_tokenizer(NANOTB_ARGS.data), encoding="utf-8") as _f:
++        _tj = _json.load(_f)
++    _bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\u00a1"), ord("\u00ac") + 1)) + list(range(ord("\u00ae"), ord("\u00ff") + 1))
++    _cs = _bs[:]
++    _n = 0
++    for _b in range(256):
++        if _b not in _bs:
++            _bs.append(_b)
++            _cs.append(256 + _n)
++            _n += 1
++    _u2b = {chr(_c): _b for _b, _c in zip(_bs, _cs)}
++    _added = {_t["id"] for _t in _tj.get("added_tokens", [])}
++    return {bytes(_u2b[_ch] for _ch in _tok): _tid for _tok, _tid in _tj["model"]["vocab"].items() if _tid not in _added}
+ 
+-def build_prefix_table(vocab_size: int) -> Tensor:
+-    """Constant lookup table mapping each token to its "prefix token".
++_PTP_BYTE_TO_ID = _marin_byte_to_id()
+ 
+-    For prefix token prediction: T' is the token whose byte string is the longest
+-    proper prefix of token T's byte string that is itself a token in the vocabulary.
+-    Tokens without a valid prefix map to -1 for "ignore this term".
+-
+-    Derived only from the static GPT-2 vocabulary -- never from the training corpus.
+-    Sorting byte strings puts every proper prefix before its extensions, so a stack of
+-    live ancestors yields the longest one in O(V log V) instead of probing every length.
+-    """
+-    byte_to_id = tiktoken.get_encoding("gpt2")._mergeable_ranks
++def build_prefix_table(vocab_size: int) -> Tensor:
++    """Constant lookup table mapping each token to its "prefix token" on the Marin byte vocabulary (nanotb port (2))."""
++    byte_to_id = _PTP_BYTE_TO_ID
+     table = [-1] * vocab_size
+     stack: list[bytes] = []  # ancestors of the current token, shortest first
+     stack_ids: list[int] = []
+@@ -1385,7 +1408,7 @@
+         # exact amax per existing 64x128 tile, removing the full-tensor reduction
+         # dependency before each FP8 quantization launch.
+         # Training token counts grow monotonically up to 24 * 2048 per rank.
+-        max_quant_tiles = triton.cdiv(24 * 2048, 64) * triton.cdiv(model_dim, 128)
++        max_quant_tiles = triton.cdiv(max(24 * 2048, 2 * CONTEXT_32K), 64) * triton.cdiv(model_dim, 128)  # nanotb 32K lock: up to 65,536 tokens/rank in stage 2
+         self.register_buffer("_mlp_x_scales", torch.full((self.num_layers,), 8.0 / 448.0))
+         # These must be independent allocations. Mutating unbind() views of one
+         # backing tensor makes AOT functionalization clone/scatter their shared
+@@ -1646,7 +1669,7 @@
+         # set block masks and key shift
+         bm_sizes = [ws_short, ws_short, ws_short, ws_long, ws_short, ws_short, None, ws_short, ws_short, ws_short, ws_long]
+         assert len(bm_sizes) == self.num_layers
+-        key_offset = [b==ws_long for b in bm_sizes] # apply partial key offset to long windows
++        key_offset = [i in (3, 10) for i in range(self.num_layers)]  # nanotb 32K lock: keep partial key offset on long-window layers (3, 10)
+ 
+         use_mlp_fp8 = self.training and self.use_fp8
+         use_attn_fp8 = self.training and self.use_fp8
+@@ -1870,57 +1893,79 @@
+             prefix_target_seq = self.prefix_table[target_seq]
+             loss_per_token = FusedSoftcappedCrossEntropy.apply(x.view(-1, x.size(-1)), target_seq, mtp_weights, prefix_target_seq, prefix_weight, self.lm_head.weight, self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, grad_scale)
+         else:
+-            logits = self.lm_head(x)
+-            logits = 23 * torch.sigmoid((logits + 5) / 7.5)
+-            logits_for_loss = logits.float()
+-            loss_per_token = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="none")
++            # nanotb port (6): slab eval CE over 8192 rows so [262144, 128256] fp32 logits (134.5 GB) are never materialized at once
++            _x2 = x.view(-1, x.size(-1))
++            _R = _x2.shape[0]
++            _parts = []
++            for _lo in range(0, _R, 8192):
++                _hi = min(_lo + 8192, _R)
++                logits = self.lm_head(_x2[_lo:_hi])
++                logits = 23 * torch.sigmoid((logits + 5) / 7.5)
++                logits_for_loss = logits.float()
++                _parts.append(F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq[_lo:_hi], reduction="none"))
++            loss_per_token = torch.cat(_parts) if len(_parts) > 1 else _parts[0]
+         return loss_per_token
+ # -----------------------------------------------------------------------------
+ # Distributed data loader
+ 
+-def _load_data_shard(file: Path):
+-    header = torch.from_file(str(file), False, 256, dtype=torch.int32) # header is 256 int32
+-    assert header[0] == 20240520, "magic number mismatch in the data .bin file"
+-    assert header[1] == 1, "unsupported version"
+-    num_tokens = int(header[2]) # number of tokens (claimed)
+-    with file.open("rb", buffering=0) as f:
+-        tokens = torch.empty(num_tokens, dtype=torch.uint16, pin_memory=True) # avoid pin_memory copy by @YouJiacheng
+-        f.seek(256 * 4)
+-        nbytes = f.readinto(tokens.numpy()) # avoid bytes->array copy by @YouJiacheng
+-        assert nbytes == 2 * num_tokens, "number of tokens read does not match header"
++NANOTB_SHARD_TOKENS = 100_000_000  # nanotb port (1): FineWeb shard size (100M tokens)
++SHARD_READ_THREADS = 4
++
++def _nanotb_shards(spec: str):
++    """nanotb port (1)(8): `nanotb:<data dir>:<split>` -> virtual shards (tokens.bin path, lo, hi, shard_offsets) of
++    whole sessions, cut at the first session end past every NANOTB_SHARD_TOKENS tokens."""
++    _, data, split = spec.split(":", 2)
++    offs = load_offsets(data, split)
++    path = os.path.join(data, split, "tokens.bin")
++    shards, s0 = [], 0
++    lo = int(offs[0, 0])
++    for j, _e in enumerate(offs[:, 1]):
++        if int(_e) - lo >= NANOTB_SHARD_TOKENS:
++            shards.append((path, lo, int(_e), offs[s0:j + 1] - lo))
++            lo, s0 = int(_e), j + 1
++    if int(offs[-1, 1]) > lo:
++        shards.append((path, lo, int(offs[-1, 1]), offs[s0:] - lo))
++    return shards
++
++def _load_data_shard(file):
++    """nanotb port (1): one virtual shard of tokens.bin (uint32 ids < 2**31, read as int32 in place of uint16)."""
++    path, lo, hi = file[:3]
++    num_tokens = hi - lo
++    with open(path, "rb", buffering=0) as f:
++        tokens = torch.empty(num_tokens, dtype=torch.int32, pin_memory=True)
++        mv = memoryview(tokens.numpy()).cast("B")
++        def _work(a, b):
++            while a < b:
++                n = os.preadv(f.fileno(), [mv[a:b]], 4 * lo + a)
++                assert n > 0, f"[shard] preadv returned {n} at byte {a}"
++                a += n
++            return a
++        edges = [(4 * num_tokens * i) // SHARD_READ_THREADS for i in range(SHARD_READ_THREADS + 1)]
++        with ThreadPoolExecutor(SHARD_READ_THREADS) as pool:
++            nbytes = max(pool.map(_work, edges, edges[1:]))
++        assert nbytes == 4 * num_tokens, "number of tokens read does not match the shard"
+     return tokens
+ 
+-BOS_ID = 50256
+-TRAIN_MAX_NUM_DOCS = {16384: 64, 32768: 96, 49152: 128}
++BOS_ID = BOS  # nanotb port (1): Marin <|begin_of_text|> 128000 in place of GPT-2's 50256
++TRAIN_MAX_NUM_DOCS = {16384: 64, 32768: 96, 49152: 128, 65536: 128}
+ 
+ class Shard:
+-    def __init__(self, tokens: Tensor, world_size: int = 1):
++    """nanotb port (8), 32K lock: sessions > 32,768 tokens are split into consecutive <= 32,768 chunks via offsets.npy;
++    matches Shard.next_batch verbatim."""
++    def __init__(self, tokens: Tensor, world_size: int = 1, shard_offs=None):
+         self.tokens = tokens
+         self.size = tokens.numel()
+         self.world_size = world_size
+         self.i = 0
+-
+-        # Partial index now, full index async
+-        self.bos_idx = (tokens[:6_000_000] == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
+-        self._full_idx = None
+-        self._loader_thread = None
+-        self._ready = threading.Event()
+-        self._loader_thread = threading.Thread(target=self._scan)
+-        self._loader_thread.start()
+-
+-    def _scan(self):
+-        self._full_idx = (self.tokens == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
+-        self._ready.set()
+-
+-    def _maybe_switch(self):
+-        # Switch to full index as soon as async scan completes
+-        if self.bos_idx is not self._full_idx and self._ready.is_set():
+-            self._loader_thread.join()
+-            self.bos_idx = self._full_idx
++        if shard_offs is None:
++            bos = (tokens == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
++            ends = np.append(bos[1:], self.size) if len(bos) else np.array([self.size], np.int64)
++            starts = bos if len(bos) else np.array([0], np.int64)
++            shard_offs = np.stack([starts, ends], axis=1)
++        self.chunks = chunk_offsets(shard_offs, CONTEXT_32K)
+ 
+     def next_batch(self, num_tokens_local: int, max_seq_len: int):
+-        self._maybe_switch()
+-        n = len(self.bos_idx)
++        n = len(self.chunks)
+         starts = [[] for _ in range(self.world_size)]
+         ends = [[] for _ in range(self.world_size)]
+ 
+@@ -1929,28 +1974,27 @@
+             cur_len = 0
+             while cur_len <= num_tokens_local:
+                 if idx >= n:
+-                    raise StopIteration(f"Insufficient BOS ahead; hit tail of shard.")
+-                cur = self.bos_idx[idx]
++                    raise StopIteration("Insufficient chunks ahead; hit tail of shard.")
++                cur = int(self.chunks[idx, 0])
++                c_end = min(int(self.chunks[idx, 1]), self.size)
++                end = min(c_end, cur + max_seq_len, cur + num_tokens_local - cur_len + 1)
+                 starts[r].append(cur)
+-                idx += 1
+-                end = min(self.bos_idx[idx] if idx < n else self.size,
+-                          cur + max_seq_len,
+-                          cur + num_tokens_local - cur_len + 1)
+                 ends[r].append(end)
+                 cur_len += end - cur
++                idx += 1
+ 
+             assert cur_len == num_tokens_local + 1
+         self.i = idx
+         return starts, ends
+ 
+     @staticmethod
+-    def load_async(file: Path, world_size: int = 1):
++    def load_async(file, world_size: int = 1):  # nanotb: Shard virtual shard tuple
+         """Returns getter function for async shard loading"""
+         result = {}
+         ready = threading.Event()
+         def load():
+             tokens = _load_data_shard(file)
+-            result['shard'] = Shard(tokens, world_size)
++            result['shard'] = Shard(tokens, world_size, file[3])
+             ready.set()
+         thread = threading.Thread(target=load)
+         thread.start()
+@@ -1984,14 +2028,15 @@
+     assert num_tokens % (world_size * grad_accum_steps) == 0, "Batch size must be divisible by world size"
+     num_tokens = num_tokens // grad_accum_steps
+ 
+-    files = [Path(file) for file in sorted(glob.glob(filename_pattern))]
++    files = _nanotb_shards(filename_pattern)  # nanotb port (1)
+     if not files:
+         raise FileNotFoundError(f"No files found for pattern: {filename_pattern}")
+ 
+-    file_iter = iter(files)  # Use itertools.cycle(files) for multi-epoch training
+-    tokens = _load_data_shard(next(file_iter))
++    file_iter = cycle(files)  # nanotb port (7): cycle over shards (also wraps dev shard across 14 warmup steps)
++    _first_file = next(file_iter)
++    tokens = _load_data_shard(_first_file)
+     if align_to_bos:
+-        shard = Shard(tokens, world_size)
++        shard = Shard(tokens, world_size, _first_file[3])
+         next_shard_getter = Shard.load_async(next(file_iter), world_size)
+     else:
+         pos = 0  # for unaligned case
+@@ -2064,9 +2109,9 @@
+ @dataclass(slots=True)
+ class Hyperparameters:
+     # data
+-    data_path = os.environ.get("DATA_PATH", ".")
+-    train_files: str = os.path.join(data_path, "data/fineweb10B/fineweb_train_*.bin") # input .bin to train on
+-    val_files: str = os.path.join(data_path, "data/fineweb10B/fineweb_val_*.bin") # input .bin to eval validation loss on
++    # nanotb port (1): nanotb train and dev splits
++    train_files: str = f"nanotb:{NANOTB_ARGS.data}:train"
++    val_files: str = f"nanotb:{NANOTB_ARGS.data}:dev"
+     val_tokens: int = 10485760 # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
+     # batch sizes
+     val_batch_size: int = 4 * 64 * 1024 * 8
+@@ -2080,10 +2125,10 @@
+     #   - (1 + m_r9) * x self-reference fuse on layer 9
+     #   - backout_lambda fully removed (slot dropped from self.scalars; absorbed into MUDD bias init)
+     val_loss_every: int = 250  # every how many steps to evaluate val loss? 0 for only at the end
+-    save_checkpoint: bool = False
++    save_checkpoint: bool = True  # nanotb port (4): save final weights to --out
+     run_evals: bool = False  # run additional evaluations after training is completed
+-    # bigram hash embedding
+-    bigram_vocab_size: int = 50304 * 15 // 2
++    # bigram hash embedding (nanotb port (2): resized proportionally from 50304 * 15 // 2 to 128256 * 15 // 2)
++    bigram_vocab_size: int = VOCAB * 15 // 2
+     bigram_dim: int = 768
+     bigram_sign_table_rows: int = 8192  # prefer a power of 2 (values ~500-15000 gave similar results)
+ 
+@@ -2159,22 +2204,24 @@
+             lr = lr * (1 - t) + 0.15 * t
+         return lr
+ 
+-# window_sizes are in units of `block_size` tokens (defined in TrainingManager)
++# nanotb port (8), 32K lock (RULE_32K.md): every sequence length and attention window is 32,768 tokens from step 0;
++# batch sizes round to whole 32,768-token sequences per GPU (>= 1 per GPU: 1 -> 1 -> 2 -> 2 x 32,768 per GPU).
++_WS_32K = CONTEXT_32K // 128  # 256 blocks of 128 = 32,768 tokens
+ TRAINING_STAGES = [
+-    TrainingStage(duration=1/3, train_max_seq_len=896, batch_size=8 * 2048 * 8, window_sizes=(1, 3), lr_mul=1.0,
++    TrainingStage(duration=1/3, train_max_seq_len=CONTEXT_32K, batch_size=1 * CONTEXT_32K * 8, window_sizes=(_WS_32K, _WS_32K), lr_mul=1.0,
+                   mtp_weights_start=[1.0, 0.5, 0.25], mtp_weights_end=[1.0, 0.5, 0.0], prefix_weight_start=0.25, prefix_weight_end=0.25),
+-    TrainingStage(duration=1/3, train_max_seq_len=2048, batch_size=16 * 2048 * 8, window_sizes=(3, 7), lr_mul=1.52,  # (16/8)**0.6
++    TrainingStage(duration=1/3, train_max_seq_len=CONTEXT_32K, batch_size=1 * CONTEXT_32K * 8, window_sizes=(_WS_32K, _WS_32K), lr_mul=1.52,  # (16/8)**0.6
+                   mtp_weights_start=[1.0, 0.5], mtp_weights_end=[1.0, 0.0], prefix_weight_start=0.25, prefix_weight_end=0.0),
+-    TrainingStage(duration=1/3, train_max_seq_len=2048, batch_size=24 * 2048 * 8, window_sizes=(5, 11), lr_mul=1.73,  # (24/8)**0.5
++    TrainingStage(duration=1/3, train_max_seq_len=CONTEXT_32K, batch_size=2 * CONTEXT_32K * 8, window_sizes=(_WS_32K, _WS_32K), lr_mul=1.73,  # (24/8)**0.5
+                   mtp_weights_start=[1.0], mtp_weights_end=[1.0], prefix_weight_start=0.0, prefix_weight_end=0.0),
+     # extension stage
+-    TrainingStage(train_max_seq_len=2048, batch_size=24 * 2048 * 8, window_sizes=(6, 13), lr_mul=1.0,  # lr_mul is not used
++    TrainingStage(train_max_seq_len=CONTEXT_32K, batch_size=2 * CONTEXT_32K * 8, window_sizes=(_WS_32K, _WS_32K), lr_mul=1.0,  # lr_mul is not used
+                   mtp_weights_start=[1.0], mtp_weights_end=[1.0], prefix_weight_start=0.0, prefix_weight_end=0.0),
+ ]
+ 
+ training_schedule = TrainingSchedule(
+     TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations,
+-    cooldown_frac=0.60,
++    cooldown_frac=0.60, ws_post_yarn_ext=_WS_32K,
+ )
+ 
+ def get_muon_momentum(step: int, muon_warmup_steps=300, muon_cooldown_steps=50, momentum_min=0.85, momentum_max=0.95):
+@@ -2417,7 +2464,7 @@
+ print0("="*100)
+ 
+ model: nn.Module = GPT(
+-    vocab_size=50257,
++    vocab_size=VOCAB,  # nanotb port (2): Marin vocab 128256
+     num_layers=11,
+     num_heads=6,
+     head_dim=128,
+@@ -2501,13 +2548,12 @@
+ gc.collect()
+ 
+ training_time_ms = 0
++_nt_curve_losses = []
++_nt_curve_steps = []
+ # start the clock
+ torch.cuda.synchronize()
+ t0 = time.perf_counter()
+-# Prefix-token table build, inside the timed region. The tokenizer was loaded at import
+-# (get_encoding is cached in tiktoken's registry), so this pays only the table construction.
+-# In-place copy keeps the buffer's tensor identity, which the compiled graph holds.
+-model.prefix_table.copy_(build_prefix_table(model.vocab_size))
++# Prefix-token table build is run inside step 0's clocked training interval below (after step-0 eval).
+ # begin training
+ train_steps = training_schedule.total_steps
+ for step in range(train_steps + 1):
+@@ -2539,24 +2585,61 @@
+         t0 = time.perf_counter()
+ 
+     if last_step:
++        if _nt_curve_losses:  # nanotb port (9): average per-step training loss across ranks and write train_curve.jsonl
++            _nt_curve_vec = torch.stack(_nt_curve_losses)
++            dist.all_reduce(_nt_curve_vec, op=dist.ReduceOp.AVG)
++            if master_process:
++                _nt_curve_path = os.path.join(NANOTB_ARGS.out, "train_curve.jsonl")
++                if os.path.exists(_nt_curve_path):
++                    os.remove(_nt_curve_path)
++                for (_cs, _ct), _cl in zip(_nt_curve_steps, _nt_curve_vec.cpu().tolist()):
++                    log_train_point(NANOTB_ARGS.out, _cs, _cl, train_seconds=_ct)
+         if master_process and args.save_checkpoint:
+-            log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
+-            os.makedirs(f"logs/{run_id}", exist_ok=True)
+-            torch.save(log, f"logs/{run_id}/state_step{step:06d}.pt")
++            _m = model._orig_mod if hasattr(model, "_orig_mod") else model
++            sd = {k: v for k, v in strip_prefix(_m.state_dict()).items() if not k.startswith(("_attn_", "_mlp_"))}
++            fa = training_manager.get_forward_args()
++            meta = dict(
++                recipe="modded-nanogpt track_1_short 2026-08-03_FP8MLPBackwardPackedQKV (record #90), nanotb 32K port",
++                vocab_size=_m.vocab_size, num_layers=_m.num_layers, num_heads=_m.num_heads, head_dim=_m.head_dim,
++                qk_dim=_m.qk_dim, model_dim=_m.lm_head.in_features,
++                bigram_vocab_size=args.bigram_vocab_size, bigram_dim=args.bigram_dim,
++                bigram_sign_table_rows=args.bigram_sign_table_rows,
++                ws_short=int(fa.ws_short), ws_long=int(fa.ws_long),
++                yarn={n: dict(angular_freq=getattr(_m, n).angular_freq.float().cpu().tolist(),
++                              attn_scale=float(getattr(_m, n).attn_scale), head_dim=getattr(_m, n).head_dim,
++                              paired=getattr(_m, n).paired) for n in ("yarn", "yarn_paired_head")},
++                dtypes={k: str(v.dtype).replace("torch.", "") for k, v in sd.items()},
++                steps=clock.steps(), train_seconds=clock.total(), val_loss=float(val_loss),
++            )
++            save_ckpt(NANOTB_ARGS.out, sd, meta, data_tokenizer(NANOTB_ARGS.data))
++            print0(f"[nanotb] saved checkpoint to {NANOTB_ARGS.out} ({len(sd)} tensors, {clock.steps()} steps)", console=True)
++        dist.barrier()
+         # the last step only has the validation loop, so break to avoid training
+         break
+ 
+     # --------------- TRAINING SECTION -----------------
++    clock.start()  # nanotb port (3): time each optimizer step (step 0 includes prefix-table construction)
++    if step == 0:
++        model.prefix_table.copy_(build_prefix_table(model.vocab_size))
++    _nt_step_loss = None
+     for idx in range(grad_accum_steps):
+         inputs, targets, cum_seqlens, bigram_inputs, bigram_cpu = train_loader.send(training_manager.train_loader_send_args)
+         training_manager.sparse_index_update(step, bigram_cpu)
+-        loss = model(inputs, targets, cum_seqlens, bigram_inputs, training_manager.get_forward_args()).sum() * grad_scale
++        _nt_loss_vec = model(inputs, targets, cum_seqlens, bigram_inputs, training_manager.get_forward_args())
++        _nt_ml = _nt_loss_vec.detach().mean() * grad_scale
++        _nt_step_loss = _nt_ml if _nt_step_loss is None else (_nt_step_loss + _nt_ml)
++        loss = _nt_loss_vec.sum() * grad_scale
+         training_manager.sparse_index_share(step)
+         loss.backward()
+-        del loss
++        del _nt_loss_vec, loss
+     training_manager.step_optimizers(step)
+     model.quantize_attn_fp8()
+     model.quantize_mlp_fp8()
++    if not clock.stop():
++        raise RuntimeError(f"[nanotb] clock budget exhausted at step {step + 1} of {train_steps}")
++    _nt_curve_losses.append(_nt_step_loss)
++    if master_process:
++        _nt_curve_steps.append((clock.steps(), clock.total()))
+ 
+     # logging
+     approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
+--- orig_triton_kernels.py	2026-11-29 16:21:20.612526000 -0500
++++ triton_kernels.py	2026-11-29 18:19:17.013876000 -0500
+@@ -1,3 +1,4 @@
++import os
+ import torch
+ import triton
+ import triton.language as tl
+@@ -916,7 +917,7 @@
+ 
+ 
+ CE_KERNEL_BLOCK_SIZE = 256
+-CE_KERNEL_VOCAB_SIZE = 50304
++CE_KERNEL_VOCAB_SIZE = 128256  # nanotb port (2): Marin vocab 128256 (already a multiple of 128)
+ 
+ CE_KERNEL_DECLS = f"""
+ constexpr int VOCAB_SIZE = {CE_KERNEL_VOCAB_SIZE};
+@@ -965,6 +966,16 @@
+   return 0.5f + __tanhf(x * 0.5f) * 0.5f;
+ }
+ 
++// nanotb port (6), compat: an H100 block has at most 227 KB of shared memory, and the bf16 sigmoid cache needs
++// VOCAB_SIZE * 2 bytes (250.5 KB at 128256). Past that limit the kernel recomputes the cached bf16 value from the
++// logit row with the identical expression, preserving exact values.
++constexpr bool CE_SMEM = VOCAB_SIZE * 2 <= 227 * 1024;
++__device__ __forceinline__ __nv_bfloat16 ce_sig_at(const __nv_bfloat16* row, int64_t j, float inv_C, float B_div_C) {
++  float tmp = __bfloat162float(row[j]);
++  tmp = sigmoid(tmp * inv_C + B_div_C);
++  return __float2bfloat16(tmp);
++}
++
+ extern "C"
+ __launch_bounds__(BLOCK_SIZE, 2)
+ __global__ void ce_fwd_bwd_kernel(
+@@ -998,7 +1009,7 @@
+ 
+   static_assert(VEC_WIDTH == 8);
+ 
+-  const __nv_bfloat16 *block_logit_ptr = logits + VOCAB_SIZE * blockIdx.x;
++  const __nv_bfloat16 *block_logit_ptr = logits + (int64_t)VOCAB_SIZE * blockIdx.x;  // nanotb port (6): 64-bit row offset
+ 
+   float inv_C = 1 / C;
+   float B_div_C = B * inv_C;
+@@ -1018,7 +1029,7 @@
+         tmp = A * tmp;
+         thread_max = max(tmp, thread_max);
+       }
+-      *(__nv_bfloat168*)(&smem[idx]) = result_sigmoid;
++      if (CE_SMEM) *(__nv_bfloat168*)(&smem[idx]) = result_sigmoid;
+     }
+   }
+ 
+@@ -1047,7 +1058,16 @@
+     int idx = i * BLOCK_SIZE * VEC_WIDTH + threadIdx.x * VEC_WIDTH;
+     __nv_bfloat168 l;
+     if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+-      l = *(__nv_bfloat168*)(&smem[idx]);
++      if (CE_SMEM) {
++        l = *(__nv_bfloat168*)(&smem[idx]);
++      } else {
++        __nv_bfloat168 r8 = *(__nv_bfloat168*)(&block_logit_ptr[idx]);
++        #pragma unroll
++        for (int k = 0; k < VEC_WIDTH; k++) {
++          float tmp = __bfloat162float(r8[k]);
++          l[k] = __float2bfloat16(sigmoid(tmp * inv_C + B_div_C));
++        }
++      }
+     }
+     #pragma unroll
+     for (int k = 0; k < VEC_WIDTH; k++) {
+@@ -1088,14 +1108,14 @@
+         float weight = mtp_weights[k];
+         int64_t target = targets[target_idx];
+         if (target >= 0 && target < VOCAB_SIZE) {
+-          float z_target = A * __bfloat162float(smem[target]);
++          float z_target = A * __bfloat162float(CE_SMEM ? smem[target] : ce_sig_at(block_logit_ptr, target, inv_C, B_div_C));
+           total_loss += weight * (lse - z_target);
+         }
+       }
+     }
+     // Same CE logic as MTP, but the target is the prefix token T' at this position.
+     if (prefix_valid) {
+-      float z_target = A * __bfloat162float(smem[prefix_target]);
++      float z_target = A * __bfloat162float(CE_SMEM ? smem[prefix_target] : ce_sig_at(block_logit_ptr, prefix_target, inv_C, B_div_C));
+       total_loss += prefix_weight * (lse - z_target);
+     }
+     losses[blockIdx.x] = total_loss;
+@@ -1115,7 +1135,17 @@
+     __nv_fp8_e5m28 result;
+ 
+     if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+-      __nv_bfloat168 sigmoid_us = *(__nv_bfloat168*)(&smem[idx]);
++      __nv_bfloat168 sigmoid_us;
++      if (CE_SMEM) {
++        sigmoid_us = *(__nv_bfloat168*)(&smem[idx]);
++      } else {
++        __nv_bfloat168 r8 = *(__nv_bfloat168*)(&block_logit_ptr[idx]);
++        #pragma unroll
++        for (int k = 0; k < VEC_WIDTH; k++) {
++          float tmp = __bfloat162float(r8[k]);
++          sigmoid_us[k] = __float2bfloat16(sigmoid(tmp * inv_C + B_div_C));
++        }
++      }
+       #pragma unroll
+       for (int j = 0; j < VEC_WIDTH; j++) {
+         float sigmoid_u = __bfloat162float(sigmoid_us[j]);
+@@ -1130,7 +1160,7 @@
+         auto result_tmp = f32_to_fp8_e5m2(grad_x);
+         result[j] = *reinterpret_cast<__nv_fp8_e5m2*>(&result_tmp);
+       }
+-      *(__nv_fp8_e5m28*)(&grad_input[blockIdx.x * VOCAB_SIZE + idx]) = result;
++      *(__nv_fp8_e5m28*)(&grad_input[(int64_t)blockIdx.x * VOCAB_SIZE + idx]) = result;
+     }
+   }
+ 
+@@ -1155,7 +1185,7 @@
+     }
+ 
+     if (valid) {
+-      float sigmoid_u = __bfloat162float(smem[target]);
++      float sigmoid_u = __bfloat162float(CE_SMEM ? smem[target] : ce_sig_at(block_logit_ptr, target, inv_C, B_div_C));
+       float z = A * sigmoid_u;
+       float p = __expf(z - lse);
+ 
+@@ -1176,20 +1206,27 @@
+       float grad_x = grad_scale * (1.0f / C * A) * (1.0f / grad_s) * grad_z * sigmoid_u * (1.0f - sigmoid_u);
+       auto result_tmp = f32_to_fp8_e5m2(grad_x);
+       auto result = *reinterpret_cast<__nv_fp8_e5m2*>(&result_tmp);
+-      grad_input[blockIdx.x * VOCAB_SIZE + target] = result;
++      grad_input[(int64_t)blockIdx.x * VOCAB_SIZE + target] = result;
+     }
+   }
+ }
+ """
+ 
++_CUDA_INC = [p for p in (
++    os.path.join(os.environ["CUDA_HOME"], "include") if os.environ.get("CUDA_HOME") else "",
++    "/usr/local/cuda-12.8/include",
++    "/usr/local/cuda/include/",
++) if p and os.path.isdir(p)][:1]
+ ce_fwd_bwd_kernel = torch.cuda._compile_kernel(
+     CE_KERNEL_DECLS + CE_KERNEL_SOURCE,
+     "ce_fwd_bwd_kernel",
+     compute_capability="90",
+-    cuda_include_dirs=["/usr/local/cuda/include/"],
++    cuda_include_dirs=_CUDA_INC or ["/usr/local/cuda/include/"],
+     nvcc_options=["-lineinfo", "--use_fast_math"],
+ )
+-ce_fwd_bwd_kernel.set_shared_memory_config(CE_KERNEL_VOCAB_SIZE * 2)
++CE_KERNEL_SMEM_BYTES = CE_KERNEL_VOCAB_SIZE * 2 if CE_KERNEL_VOCAB_SIZE * 2 <= 227 * 1024 else 0
++if CE_KERNEL_SMEM_BYTES:
++    ce_fwd_bwd_kernel.set_shared_memory_config(CE_KERNEL_SMEM_BYTES)
+ 
+ @torch.library.custom_op("nanogpt::ce_fwd_bwd", mutates_args={"losses", "grad_input"})
+ def ce_fwd_bwd(
+@@ -1214,7 +1251,7 @@
+         (CE_KERNEL_BLOCK_SIZE, 1, 1),
+         (logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
+          n_rows, n_predict, A, B, C, grad_s, grad_scale),
+-        shared_mem=CE_KERNEL_VOCAB_SIZE * 2,
++        shared_mem=CE_KERNEL_SMEM_BYTES,
+     )
+ 
+ class FusedSoftcappedCrossEntropy(torch.autograd.Function):
+@@ -1260,16 +1297,16 @@
+         ce_fwd_bwd(logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
+              n_rows, n_predict, A, B, C, grad_s, grad_scale)
+ 
+-        ctx.save_for_backward(logits, targets, mtp_weights, lse, x, lm_head_weight, x_f8, w_f8, grad_input)
++        # nanotb port (6): drop unused 16.8 GB `logits` from saved_tensors (ce_fwd_bwd already wrote grad_input)
++        ctx.save_for_backward(x_f8, w_f8, grad_input)
+         ctx.params = (A, B, C, x_s, w_s, grad_s)
+         return losses
+ 
+     @staticmethod
+     def backward(ctx, grad_output):
+-        logits, targets, mtp_weights, lse, x, lm_head_weight, x_f8, w_f8, grad_input = ctx.saved_tensors
++        x_f8, w_f8, grad_input = ctx.saved_tensors
+         A, B, C, x_s, w_s, grad_s = ctx.params
+-        n_rows, n_cols = logits.shape
+-        n_predict = mtp_weights.shape[0]
++        n_rows, n_cols = grad_input.shape
+ 
+         grad_output = grad_output.contiguous()
+ 

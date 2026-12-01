@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nanotb"
+version = "0.1.0"
+description = "Pretraining benchmark on coding-agent trajectories (AgenticBPB)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.24",
+    "tokenizers>=0.19",
+    "pyarrow>=14.0",
+    "huggingface_hub>=0.23",
+    "kernels>=0.5; platform_system == 'Linux'",
+    "triton>=3.0; platform_system == 'Linux'",
+]
+
+[project.optional-dependencies]
+baselines = [
+    "wandb>=0.16",
+]
+
+[tool.setuptools.packages.find]
+include = ["nanotb*"]

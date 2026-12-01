@@ -1,0 +1,412 @@
+--- orig_train.py
++++ train.py
+@@ -15,9 +15,21 @@
+ import time
+ import uuid
+ from dataclasses import dataclass
+-from itertools import accumulate, pairwise
++from itertools import accumulate, cycle, pairwise
+ from pathlib import Path
+ import gc
++import numpy as np
++
++# -----------------------------------------------------------------------------
++# nanotb port (1)(3)(4): the judge runs `torchrun ... train.py --data D --out O --seed S`.
++import argparse as _argparse
++from nanotb import clock  # nanotb port (3): the judge's training clock
++from nanotb_common import VOCAB, BOS, data_tokenizer, load_offsets, log_train_point, save_ckpt, strip_prefix
++_nt_ap = _argparse.ArgumentParser()
++_nt_ap.add_argument("--data", required=True)
++_nt_ap.add_argument("--out", required=True)
++_nt_ap.add_argument("--seed", type=int, default=0)
++NANOTB_ARGS, _ = _nt_ap.parse_known_args()
+ 
+ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+ import torch
+@@ -49,6 +61,7 @@
+ device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+ torch.cuda.set_device(device)
+ dist.init_process_group(backend="nccl", device_id=device)
++clock.init(NANOTB_ARGS.out)  # nanotb port (3): after init_process_group so clock.jsonl records world_size 8
+ dist.barrier()
+ master_process = (rank == 0) # this process will do logging, checkpointing etc.
+ 
+@@ -875,6 +888,7 @@
+         self.angular_freq = angular_freq
+         # start with 0.1, inspired by 0.12 from @leloykun and learnable scalars used by @brendanh0gan https://x.com/hi_tysam/status/1879693583898591283
+         self.attn_scale = 0.1
++        self.apply(3 * 128, 32768)  # nanotb 32K lock: fix YaRN at 32,768 from step 0 (keeping base 1024 and dims)
+ 
+     def apply(self, old_window: int, new_window: int, alpha: int=1, beta: int=32):
+         rotations = old_window * self.angular_freq / (2 * torch.pi)
+@@ -907,7 +921,7 @@
+     attn_gate_w: torch.Tensor
+     ve_gate_w: torch.Tensor
+ 
+-flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
++flash_attn_interface = get_kernel('kernels-community/flash-attn3', version=1).flash_attn_interface  # nanotb port (6): cached offline FA3 build
+ 
+ class CausalSelfAttention(nn.Module):
+     def __init__(self, dim: int, head_dim: int, num_heads: int, paired: bool = False):
+@@ -968,6 +982,7 @@
+ 
+             seqlens = 2 * seqlens
+             max_len = 2 * max_len
++            bm_size = 2 * bm_size  # nanotb 32K lock: paired heads double sequence length, so 2 * 32768 = full 32K causal window
+ 
+         # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
+         y = flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
+@@ -1195,7 +1210,7 @@
+         # set block masks and key shift
+         bm_sizes = [ws_short, ws_short, ws_short, ws_long, ws_short, ws_short, None, ws_short, ws_short, ws_short, ws_long]
+         assert len(bm_sizes) == self.num_layers
+-        key_offset = [b==ws_long for b in bm_sizes] # apply partial key offset to long windows
++        key_offset = [i in (3, 10) for i in range(self.num_layers)]  # nanotb 32K lock: keep partial key offset on long-window layers 3 & 10 when ws_short == ws_long == 32768
+ 
+         # Embedding lookup - embed is synced from lm_head during tied phase by optimizer
+         x = self.embed(input_seq)
+@@ -1305,56 +1320,63 @@
+             losses = FusedSoftcappedCrossEntropy.apply(x.view(-1, x.size(-1)), target_seq, mtp_weights, self.lm_head.weight, self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s)
+             loss = losses.sum()
+         else:
+-            logits = self.lm_head(x)
+-            logits = 23 * torch.sigmoid((logits + 5) / 7.5)
+-            logits_for_loss = logits.float()
+-            loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
++            # nanotb port (6): slab eval CE over 8192 rows so [262144, 128256] fp32 logits (134.5 GB) are never materialized at once
++            x_flat = x.view(-1, x.size(-1))
++            loss_sum = x.new_zeros((), dtype=torch.float32)
++            for _a in range(0, x_flat.size(0), 8192):
++                _lg = self.lm_head(x_flat[_a:_a + 8192])
++                _lg = (23 * torch.sigmoid((_lg + 5) / 7.5)).float()
++                loss_sum = loss_sum + F.cross_entropy(_lg, target_seq[_a:_a + 8192], reduction="sum")
++            loss = loss_sum / target_seq.numel()
+         return loss
+ # -----------------------------------------------------------------------------
+-# Distributed data loader
++# Distributed data loader (nanotb port (1), (7) + 32K context lock)
+ 
+-def _load_data_shard(file: Path):
+-    header = torch.from_file(str(file), False, 256, dtype=torch.int32) # header is 256 int32
+-    assert header[0] == 20240520, "magic number mismatch in the data .bin file"
+-    assert header[1] == 1, "unsupported version"
+-    num_tokens = int(header[2]) # number of tokens (claimed)
+-    with file.open("rb", buffering=0) as f:
+-        tokens = torch.empty(num_tokens, dtype=torch.uint16, pin_memory=True) # avoid pin_memory copy by @YouJiacheng
+-        f.seek(256 * 4)
+-        nbytes = f.readinto(tokens.numpy()) # avoid bytes->array copy by @YouJiacheng
+-        assert nbytes == 2 * num_tokens, "number of tokens read does not match header"
+-    return tokens
++BOS_ID = BOS  # nanotb port (1): Marin <|begin_of_text|> 128000 in place of GPT-2's 50256
++NANOTB_CHUNK_LEN = 32768  # nanotb 32K lock: split sessions > 32,768 into consecutive chunks <= 32,768, no token dropped
+ 
+-BOS_ID = 50256
++class _MemmapTokens:
++    """Memory-mapped uint32 tokens.bin (values < 128256 < 2**31, read as int32) returning writable CPU torch.int32 slices."""
++    def __init__(self, path: str):
++        self._mm = np.memmap(path, dtype=np.int32, mode="r")
++
++    def __len__(self):
++        return len(self._mm)
++
++    def numel(self):
++        return len(self._mm)
++
++    def __getitem__(self, sl):
++        return torch.from_numpy(np.array(self._mm[sl], dtype=np.int32, copy=True))
++
++def _nanotb_shards(spec: str):
++    _, data, split = spec.split(":", 2)
++    return [(data, split)]
++
++def _load_data_shard(spec_item):
++    data, split = spec_item
++    return _MemmapTokens(os.path.join(data, split, "tokens.bin")), load_offsets(data, split)
++
++def _build_32k_chunks(offsets: np.ndarray, max_chunk: int = NANOTB_CHUNK_LEN) -> np.ndarray:
++    """Split each session [a, b) into consecutive chunks of <= max_chunk tokens (BOS only where the session has it)."""
++    chunks = []
++    for a, b in offsets:
++        a, b = int(a), int(b)
++        for c in range(a, b, max_chunk):
++            chunks.append((c, min(c + max_chunk, b)))
++    return np.asarray(chunks, dtype=np.int64)
+ 
+ class Shard:
+-    def __init__(self, tokens: Tensor, world_size: int = 1):
+-        self.tokens = tokens
+-        self.size = tokens.numel()
++    # nanotb 32K lock: sessions > 32,768 split into <= 32,768 chunks via offsets.npy; matches Shard.next_batch verbatim.
++    def __init__(self, shard_data, world_size: int = 1):
++        self.tokens, offsets = shard_data
++        self.size = self.tokens.numel()
+         self.world_size = world_size
++        self.chunks = _build_32k_chunks(offsets, NANOTB_CHUNK_LEN)
+         self.i = 0
+ 
+-        # Partial index now, full index async
+-        self.bos_idx = (tokens[:6_000_000] == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
+-        self._full_idx = None
+-        self._loader_thread = None
+-        self._ready = threading.Event()
+-        self._loader_thread = threading.Thread(target=self._scan)
+-        self._loader_thread.start()
+-
+-    def _scan(self):
+-        self._full_idx = (self.tokens == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
+-        self._ready.set()
+-
+-    def _maybe_switch(self):
+-        # Switch to full index as soon as async scan completes
+-        if self.bos_idx is not self._full_idx and self._ready.is_set():
+-            self._loader_thread.join()
+-            self.bos_idx = self._full_idx
+-
+     def next_batch(self, num_tokens_local: int, max_seq_len: int):
+-        self._maybe_switch()
+-        n = len(self.bos_idx)
++        n = len(self.chunks)
+         starts = [[] for _ in range(self.world_size)]
+         ends = [[] for _ in range(self.world_size)]
+ 
+@@ -1363,12 +1385,11 @@
+             cur_len = 0
+             while cur_len <= num_tokens_local:
+                 if idx >= n:
+-                    raise StopIteration(f"Insufficient BOS ahead; hit tail of shard.")
+-                cur = self.bos_idx[idx]
++                    raise StopIteration("Insufficient chunks ahead; hit tail of shard.")
++                cur = int(self.chunks[idx, 0])
++                c_end = min(int(self.chunks[idx, 1]), self.size)
++                end = min(c_end, cur + max_seq_len, cur + num_tokens_local - cur_len + 1)
+                 starts[r].append(cur)
+-                end = min(self.bos_idx[idx + 1] if idx + 1 < n else self.size,
+-                          cur + max_seq_len,
+-                          cur + num_tokens_local - cur_len + 1)
+                 ends[r].append(end)
+                 cur_len += end - cur
+                 idx += 1
+@@ -1378,13 +1399,13 @@
+         return starts, ends
+ 
+     @staticmethod
+-    def load_async(file: Path, world_size: int = 1):
++    def load_async(spec_item, world_size: int = 1):
+         """Returns getter function for async shard loading"""
+         result = {}
+         ready = threading.Event()
+         def load():
+-            tokens = _load_data_shard(file)
+-            result['shard'] = Shard(tokens, world_size)
++            shard_data = _load_data_shard(spec_item)
++            result['shard'] = Shard(shard_data, world_size)
+             ready.set()
+         thread = threading.Thread(target=load)
+         thread.start()
+@@ -1401,14 +1422,15 @@
+     assert num_tokens % (world_size * grad_accum_steps) == 0, "Batch size must be divisible by world size"
+     num_tokens = num_tokens // grad_accum_steps
+ 
+-    files = [Path(file) for file in sorted(glob.glob(filename_pattern))]
++    files = _nanotb_shards(filename_pattern)
+     if not files:
+         raise FileNotFoundError(f"No files found for pattern: {filename_pattern}")
+ 
+-    file_iter = iter(files)  # Use itertools.cycle(files) for multi-epoch training
+-    tokens = _load_data_shard(next(file_iter))
++    file_iter = cycle(files)  # nanotb port (7): wrap around if multi-epoch is ever needed
++    shard_data = _load_data_shard(next(file_iter))
++    tokens = shard_data[0]
+     if align_to_bos:
+-        shard = Shard(tokens, world_size)
++        shard = Shard(shard_data, world_size)
+         next_shard_getter = Shard.load_async(next(file_iter), world_size)
+     else:
+         pos = 0  # for unaligned case
+@@ -1425,21 +1447,19 @@
+                 # This shard is exhausted, load the next one in the next loop iteration.
+                 shard = next_shard_getter()
+                 tokens = shard.tokens
+-                try:
+-                    next_shard_getter = Shard.load_async(next(file_iter), world_size)
+-                except StopIteration:
+-                    next_shard_getter = None  # no more shards to preload
++                next_shard_getter = Shard.load_async(next(file_iter), world_size)
+                 continue
+ 
+             buf = torch.cat([tokens[i:j] for i, j in zip(start_idxs, end_idxs)])
+             _inputs = buf[:-1]
+             _targets = buf[1:]
+             end_idxs[-1] -= 1  # last document was too long to account for _targets offset
+-            cum_lengths = (end_idxs - start_idxs).cumsum(0)
++            lens = end_idxs - start_idxs
++            cum_lengths = lens[lens > 0].cumsum(0)
+ 
+         else:
+-            if pos + num_tokens + 1 >= len(tokens):  # should not occur for val data
+-                tokens, pos = _load_data_shard(next(file_iter)), 0
++            if pos + num_tokens + 1 >= len(tokens):  # wrap if val split is ever smaller than requested tokens
++                tokens, pos = _load_data_shard(next(file_iter))[0], 0
+ 
+             pos_local = pos + rank * num_tokens_local
+             buf = tokens[pos_local: pos_local + num_tokens_local + 1]
+@@ -1477,13 +1497,12 @@
+ 
+ @dataclass
+ class Hyperparameters:
+-    # data
+-    data_path = os.environ.get("DATA_PATH", ".")
+-    train_files: str = os.path.join(data_path, "data/fineweb10B/fineweb_train_*.bin") # input .bin to train on
+-    val_files: str = os.path.join(data_path, "data/fineweb10B/fineweb_val_*.bin") # input .bin to eval validation loss on
++    # data (nanotb port (1))
++    train_files: str = f"nanotb:{NANOTB_ARGS.data}:train"
++    val_files: str = f"nanotb:{NANOTB_ARGS.data}:dev"
+     val_tokens: int = 10485760 # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
+     # batch sizes
+-    train_max_seq_len: int = 128 * 16
++    train_max_seq_len: int = 32768  # nanotb 32K lock (was 128 * 16 = 2048)
+     val_batch_size: int = 4 * 64 * 1024 * 8
+     # schedule
+     num_scheduled_iterations: int = 1470  # number of steps to complete lr and ws schedule
+@@ -1491,9 +1510,9 @@
+     # evaluation and logging
+     run_id: str = f"{uuid.uuid4()}"
+     val_loss_every: int = 250  # every how many steps to evaluate val loss? 0 for only at the end
+-    save_checkpoint: bool = False
+-    # bigram hash embedding
+-    bigram_vocab_size: int = 50304 * 5
++    save_checkpoint: bool = True  # nanotb port (4): save final weights to --out
++    # bigram hash embedding (nanotb port (2): resized from 50304 * 5 to 128256 * 5)
++    bigram_vocab_size: int = VOCAB * 5
+ 
+ args = Hyperparameters()
+ 
+@@ -1560,20 +1579,21 @@
+             lr = lr * (1 - t) + 0.1 * t
+         return lr
+ 
+-# window_sizes are in units of `block_size` tokens (defined in TrainingManager)
++# window_sizes are in units of `block_size` (128) tokens; nanotb 32K lock: 256 * 128 = 32768 everywhere,
++# batch_size rounded to whole 32,768-token sequences per GPU (>= 1 per GPU: 8->262144, 16->262144, 24->524288)
+ TRAINING_STAGES = [
+-    TrainingStage(duration=1/3, batch_size=8 * 2048 * 8, window_sizes=(1, 3), lr_mul=1.0,
++    TrainingStage(duration=1/3, batch_size=1 * 32768 * 8, window_sizes=(256, 256), lr_mul=1.0,
+                   mtp_weights_start=[1.0, 0.5, 0.25], mtp_weights_end=[1.0, 0.5, 0.0]),
+-    TrainingStage(duration=1/3, batch_size=16 * 2048 * 8, window_sizes=(3, 7), lr_mul=1.52,  # (16/8)**0.6
++    TrainingStage(duration=1/3, batch_size=1 * 32768 * 8, window_sizes=(256, 256), lr_mul=1.52,  # (16/8)**0.6
+                   mtp_weights_start=[1.0, 0.5], mtp_weights_end=[1.0, 0.0]),
+-    TrainingStage(duration=1/3, batch_size=24 * 2048 * 8, window_sizes=(5, 11), lr_mul=1.73,  # (24/8)**0.5
++    TrainingStage(duration=1/3, batch_size=2 * 32768 * 8, window_sizes=(256, 256), lr_mul=1.73,  # (24/8)**0.5
+                   mtp_weights_start=[1.0], mtp_weights_end=[1.0]),
+     # extension stage
+-    TrainingStage(batch_size=24 * 2048 * 8, window_sizes=(6, 13), lr_mul=1.0,  # lr_mul is not used
++    TrainingStage(batch_size=2 * 32768 * 8, window_sizes=(256, 256), lr_mul=1.0,  # lr_mul is not used
+                   mtp_weights_start=[1.0], mtp_weights_end=[1.0]),
+ ]
+ 
+-training_schedule = TrainingSchedule(TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations, cooldown_frac=0.60)
++training_schedule = TrainingSchedule(TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations, cooldown_frac=0.60, ws_post_yarn_ext=256)
+ 
+ def get_muon_momentum(step: int, muon_warmup_steps=300, muon_cooldown_steps=50, momentum_min=0.85, momentum_max=0.95):
+     # warmup phase: linearly increase momentum from min to max
+@@ -1759,8 +1779,12 @@
+ print0(nvidia_smi())
+ print0("="*100)
+ 
++if NANOTB_ARGS.seed:
++    torch.manual_seed(NANOTB_ARGS.seed)
++    torch.cuda.manual_seed_all(NANOTB_ARGS.seed)
++
+ model: nn.Module = GPT(
+-    vocab_size=50257,
++    vocab_size=VOCAB,  # nanotb port (2): Marin vocab 128256 (already a multiple of 128)
+     num_layers=11,
+     num_heads=6,
+     head_dim=128,
+@@ -1820,14 +1844,35 @@
+ 
+ gc.collect()
+ 
++def _nanotb_save(val_loss_val):
++    if master_process:
++        _m = model._orig_mod if hasattr(model, "_orig_mod") else model
++        sd = strip_prefix(_m.state_dict())
++        fa = training_manager.get_forward_args()
++        meta = dict(
++            recipe="modded-nanogpt track_1_short 2026-02-12_ParallelResiduals (record #73), nanotb 32K port",
++            vocab_size=_m.vocab_size, num_layers=_m.num_layers, num_heads=6, head_dim=128, model_dim=768,
++            bigram_vocab_size=args.bigram_vocab_size,
++            ws_short=int(fa.ws_short), ws_long=int(fa.ws_long),
++            yarn=dict(angular_freq=_m.yarn.angular_freq.float().cpu().tolist(), attn_scale=float(_m.yarn.attn_scale)),
++            yarn_paired_head=dict(angular_freq=_m.yarn_paired_head.angular_freq.float().cpu().tolist(),
++                                  attn_scale=float(_m.yarn_paired_head.attn_scale)),
++            dtypes={k: str(v.dtype).replace("torch.", "") for k, v in sd.items()},
++            steps=clock.steps(), train_seconds=clock.total(), val_loss=float(val_loss_val),
++        )
++        save_ckpt(NANOTB_ARGS.out, sd, meta, data_tokenizer(NANOTB_ARGS.data))
++    dist.barrier()
++
+ training_time_ms = 0
++_budget_done = False
++_train_curve = []  # nanotb port (9): per-step (step, train_seconds, gpu_loss_nats_per_tok)
+ # start the clock
+ torch.cuda.synchronize()
+ t0 = time.perf_counter()
+ # begin training
+ train_steps = training_schedule.total_steps
+ for step in range(train_steps + 1):
+-    last_step = (step == train_steps)
++    last_step = (step == train_steps) or _budget_done
+     training_manager.advance_schedule(step)
+     # --------------- VALIDATION SECTION -----------------
+     if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
+@@ -1855,23 +1900,44 @@
+         t0 = time.perf_counter()
+ 
+     if last_step:
+-        if master_process and args.save_checkpoint:
+-            log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
+-            os.makedirs(f"logs/{run_id}", exist_ok=True)
+-            torch.save(log, f"logs/{run_id}/state_step{step:06d}.pt")
++        if args.save_checkpoint:
++            _nanotb_save(val_loss)  # nanotb port (4): final weights to --out
+         # the last step only has the validation loop, so break to avoid training
+         break
+ 
+     # --------------- TRAINING SECTION -----------------
++    _st, _t = training_schedule.lookup(step)
++    _mw = [a + (b - a) * _t for a, b in zip(_st.mtp_weights_start, _st.mtp_weights_end)]
++    _micro_losses = []
++    _step_weight = 0.0
++    clock.start()  # nanotb port (3)
+     for idx in range(grad_accum_steps):
+         inputs, targets, cum_seqlens = train_loader.send(training_manager.train_loader_send_args)
+-        (model(inputs, targets, cum_seqlens, training_manager.get_forward_args()) * grad_scale).backward()
++        _raw_loss = model(inputs, targets, cum_seqlens, training_manager.get_forward_args())
++        _micro_losses.append(_raw_loss.detach())
++        _n_tok = inputs.numel()
++        _step_weight += sum(w * max(0, _n_tok - k) for k, w in enumerate(_mw))
++        (_raw_loss * grad_scale).backward()
+     training_manager.step_optimizers(step)
++    if not clock.stop():  # nanotb port (3)
++        _budget_done = True
++    _train_curve.append((clock.steps(), clock.total(), torch.stack(_micro_losses).sum() / _step_weight))
+ 
+     # logging
+     approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
+     print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+ 
++if _train_curve:  # nanotb port (9): average per-step training loss across ranks and write <out>/train_curve.jsonl
++    _curve_losses = torch.stack([_l.float() for _, _, _l in _train_curve])
++    dist.all_reduce(_curve_losses, op=dist.ReduceOp.SUM)
++    _curve_losses /= world_size
++    if master_process:
++        _curve_path = os.path.join(NANOTB_ARGS.out, "train_curve.jsonl")
++        if os.path.exists(_curve_path):
++            os.remove(_curve_path)
++        for (_s, _ts, _), _l in zip(_train_curve, _curve_losses.tolist()):
++            log_train_point(NANOTB_ARGS.out, _s, _l, train_seconds=_ts)
++
+ print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
+        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+ dist.destroy_process_group()

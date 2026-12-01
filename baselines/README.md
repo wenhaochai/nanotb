@@ -1,0 +1,62 @@
+# `nanotb` Reference Baselines and Historical Ports
+
+Every directory under `baselines/` (except `baselines/common/`) is a self-contained `nanotb` submission directory (`train.py` + `model.py`) that can be evaluated directly with `python -m nanotb.judge` or packed with `python scripts/pack.py`. See [`../docs/BASELINES.md`](../docs/BASELINES.md) for the complete per-record table of dates, steps, clocked seconds, `dev` AgenticBPB scores, and reproduction commands.
+
+---
+
+## 1. Native Open-Track Baseline (`baselines/qwen3_130m`)
+
+- **Architecture:** 154.2M-parameter Qwen3 Transformer (`22.8M` non-embedding parameters plus untied `128,256 x 512` `embed` and `lm_head`; directory named `qwen3_130m` from its 100K-vocab configuration; 6 layers, hidden 512, SwiGLU MLP 1792, 8 query/KV heads, head dim 64, QK RMSNorm, `hybrid_norm` pre/post RMSNorm, RoPE `theta = 500,000`, 32,768 sequence length, FlashAttention-3 varlen with per-document `cu_seqlens`).
+- **Optimizer:** MuonH on Transformer block matrices (5-step Newton-Schulz, Nesterov momentum 0.95, Frobenius-norm-preserving step), AdamH on `lm_head`, and Adam on embeddings and RMSNorm weights, with time-aware linear decay inside the `900.0 s` clock.
+- **Run command:**
+  ```bash
+  python -m nanotb.judge --mode train --submission baselines/qwen3_130m --data ./nanotb_data --out ./runs/qwen3_130m
+  ```
+
+---
+
+## 2. Historical Record Ports (`baselines/speedrun/`, `baselines/slowrun_tiny/`, `baselines/slowrun_limited/`, `baselines/slowrun_twohour/`)
+
+Historical pretraining records from [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt) and [`slowrun`](https://github.com/qlabs-eng/slowrun) are ported under a unified **32,768-token context lock** (see [`../docs/PORTING_32K.md`](../docs/PORTING_32K.md) for the exact porting rules).
+
+- **`baselines/speedrun/` (93 records):** `modded-nanogpt` Track 1 short records, running each record's original step count at 32K context:
+  ```bash
+  NANOTB_TRAIN_SECONDS=86400 NANOTB_WALL_SECONDS=90000 \
+      python -m nanotb.judge --mode train \
+      --submission baselines/speedrun/01_2024-10-13_llmc \
+      --data ./nanotb_data --out ./runs/speedrun_01
+  ```
+- **`baselines/slowrun_tiny/` (15 records):** `slowrun` Tiny Track records (#01 through #15), running with the 900 s clocked cap, 100M-token session subset (`NC.slowrun_subset`), and time-aware progress schedule at 32K context:
+  ```bash
+  python -m nanotb.judge --mode train \
+      --submission baselines/slowrun_tiny/01_baseline \
+      --data ./nanotb_data --out ./runs/slowrun_tiny_01
+  ```
+- **`baselines/slowrun_limited/` (20 records):** `slowrun` Limited Compute Track records, running with the 3,600 s clocked cap, 100M-token session subset (`NC.slowrun_subset`), and time-aware progress schedule at 32K context:
+  ```bash
+  NANOTB_TRAIN_SECONDS=3600 NANOTB_WALL_SECONDS=5400 \
+      python -m nanotb.judge --mode train \
+      --submission baselines/slowrun_limited/01_baseline \
+      --data ./nanotb_data --out ./runs/slowrun_limited_01
+  ```
+- **`baselines/slowrun_twohour/` (4 records):** `slowrun` Two-Hour Track records, running with the 7,200 s clocked cap, 100M-token session subset (`NC.slowrun_subset`), and time-aware progress schedule at 32K context:
+  ```bash
+  NANOTB_TRAIN_SECONDS=7200 NANOTB_WALL_SECONDS=9600 \
+      python -m nanotb.judge --mode train \
+      --submission baselines/slowrun_twohour/01_baseline_mtp \
+      --data ./nanotb_data --out ./runs/slowrun_twohour_01
+  ```
+- **`baselines/common/`:** Holds `nanotb_common.py` (32K chunking/packing loader, tokenizer wrapper, checkpoint I/O, row-chunked logit helper, and `train_curve.jsonl` logger) and `sync.sh` (copies `nanotb_common.py` into every port directory so each port stays self-contained).
+
+*(Includes 132 historical ports whose current code has passed automated audit gates G1–G6: 93 `speedrun`, 15 `slowrun_tiny`, 20 `slowrun_limited`, and 4 `slowrun_twohour`. Historical port `train.py` scripts preserve upstream top-level CUDA/distributed setup and expect to be invoked via `torchrun` on CUDA GPUs with `nanotb` installed, as run by `python -m nanotb.judge`. Tested reproduction stack: `torch 2.10+cu128` on 8xH100 Hopper `sm_90` GPUs; `pip install -e ".[baselines]"` installs optional offline `wandb` logging for slowrun ports, and CUDA toolkit headers in `$CUDA_HOME/include` or `/usr/local/cuda/include` are required by the 15 `torch.cuda._compile_kernel` ports: `speedrun` `#79`, `#81`–`#91` and `slowrun_tiny` `#13`–`#15`.)*
+
+---
+
+## 3. Upstream Licenses and Attribution
+
+Each historical port preserves its upstream source files verbatim as `orig_*` and documents authorship, commit SHA, and adaptation hunks in `PORT.md` and `PORT.diff`:
+
+- **`modded-nanogpt` (`baselines/speedrun/`):** MIT License, Copyright (c) 2024 Keller Jordan (<https://github.com/KellerJordan/modded-nanogpt>), with individual record contributors credited in each port's `PORT.md`.
+- **`llm.c` (upstream origin of `speedrun/01_2024-10-13_llmc`):** MIT License, Copyright (c) 2024 Andrej Karpathy (<https://github.com/karpathy/llm.c>).
+- **`slowrun` (`baselines/slowrun_tiny/`, `baselines/slowrun_limited/`, `baselines/slowrun_twohour/`):** MIT License, Copyright (c) 2025 Q Labs (<https://github.com/qlabs-eng/slowrun>).
+- **`nanochat` (upstream codebase modified by `slowrun`):** MIT License, Copyright (c) 2025 Andrej Karpathy (<https://github.com/karpathy/nanochat>).

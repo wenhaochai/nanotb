@@ -1,0 +1,39 @@
+# Built datasets and scratch workspaces
+nanotb_data/
+raw_data/
+work/
+runs/
+out/
+logs/
+ckpt/
+checkpoints/
+wandb/
+*.parts/
+
+# Binary weights, token buffers, and archives
+*.bin
+*.npy
+*.npz
+*.pt
+*.pth
+*.safetensors
+*.sqsh
+*.tar
+*.tar.gz
+*.zip
+
+# Run logs and environment files
+train_curve.jsonl
+val_curve.jsonl
+train_log.jsonl
+clock.jsonl
+result.json
+.env
+
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/

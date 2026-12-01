@@ -1,0 +1,801 @@
+--- orig_cuda_kernels.py
++++ cuda_kernels.py
+@@ -13,9 +13,10 @@
+ rank compiles against cuda:0 and non-zero ranks later hit "CUDA error: invalid
+ resource handle" when launching the kernel on their own device.
+ 
+-CE_KERNEL_VOCAB_SIZE is fixed at 50304 = the model's padded vocab.
++CE_KERNEL_VOCAB_SIZE is fixed at 128256 = the Marin vocabulary (already a multiple of 64/256).
+ """
+ 
++import os
+ import torch
+ 
+ import triton
+@@ -79,11 +80,15 @@
+ 
+ 
+ CE_KERNEL_BLOCK_SIZE = 256
+-CE_KERNEL_VOCAB_SIZE = 50304
++CE_KERNEL_VOCAB_SIZE = 128256  # nanotb port change (2): Marin vocab 128256 (was 50304)
++# nanotb port change (6): 128256 * 2 B = 250.5 KiB exceeds Hopper sm_90's 227 KiB dynamic shared
++# memory limit; cache 98304 bf16 values (192 KiB, 48 * BLOCK_SIZE * 8) in smem and recompute the tail.
++CE_KERNEL_SMEM_ELEMS = 98304
+ 
+ CE_KERNEL_DECLS = f"""
+ constexpr int VOCAB_SIZE = {CE_KERNEL_VOCAB_SIZE};
+ constexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};
++constexpr int SMEM_ELEMS = {CE_KERNEL_SMEM_ELEMS};
+ """
+ 
+ CE_KERNEL_SOURCE = """
+@@ -121,9 +126,27 @@
+ 
+ template<typename T> __device__ constexpr T CEIL_DIV(T a, T b) { return (a + b - 1) / b; }
+ 
++__device__ __forceinline__ float safe_tanh(float val, float cap) {
++    if (isnan(val)) return val;
++    float u = fminf(fmaxf(val / cap, -20.0f), 20.0f);
++    return tanhf(u);
++}
++
++__device__ __forceinline__ float load_tanh_scalar(
++    const __nv_bfloat16* smem,
++    const __nv_bfloat16* block_logit_ptr,
++    int64_t idx,
++    float cap)
++{
++    __nv_bfloat16 tb = (idx < SMEM_ELEMS)
++        ? smem[idx]
++        : __float2bfloat16(safe_tanh(__bfloat162float(block_logit_ptr[idx]), cap));
++    return __bfloat162float(tb);
++}
++
+ 
+ extern "C"
+-__launch_bounds__(BLOCK_SIZE, 2)
++__launch_bounds__(BLOCK_SIZE, 1)
+ __global__ void ce_fwd_bwd_kernel(
+     const __nv_bfloat16* __restrict__ logits,
+     const int64_t* __restrict__ targets,
+@@ -147,12 +170,13 @@
+   extern __shared__ __nv_bfloat16 smem[];
+ 
+   static_assert(VEC_WIDTH == 8);
++  static_assert(SMEM_ELEMS % (BLOCK_SIZE * VEC_WIDTH) == 0);
+ 
+-  const __nv_bfloat16 *block_logit_ptr = logits + VOCAB_SIZE * blockIdx.x;
++  const __nv_bfloat16 *block_logit_ptr = logits + (int64_t)VOCAB_SIZE * blockIdx.x;
+ 
+   float thread_max = -CUDART_INF_F;
+ 
+-  #pragma unroll 25
++  #pragma unroll 8
+   for (int i = 0; i < NUM_LOADS; i++) {
+     int idx = i * BLOCK_SIZE * VEC_WIDTH + threadIdx.x * VEC_WIDTH;
+     if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+@@ -160,13 +184,14 @@
+       __nv_bfloat168 result_t;
+       #pragma unroll
+       for (int k = 0; k < VEC_WIDTH; k++) {
+-        float tmp = __bfloat162float(result[k]);
+-        tmp = tanhf(tmp / cap);
++        float tmp = safe_tanh(__bfloat162float(result[k]), cap);
+         result_t[k] = __float2bfloat16(tmp);
+-        tmp = cap * tmp;
++        tmp = cap * __bfloat162float(result_t[k]);
+         thread_max = max(tmp, thread_max);
+       }
+-      *(__nv_bfloat168*)(&smem[idx]) = result_t;
++      if (idx < SMEM_ELEMS) {
++        *(__nv_bfloat168*)(&smem[idx]) = result_t;
++      }
+     }
+   }
+ 
+@@ -190,12 +215,20 @@
+   }
+ 
+   float thread_sum = 0.0f;
+-  #pragma unroll 2
++  #pragma unroll 4
+   for (int i = 0; i < NUM_LOADS; i++) {
+     int idx = i * BLOCK_SIZE * VEC_WIDTH + threadIdx.x * VEC_WIDTH;
+     __nv_bfloat168 l;
+     if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+-      l = *(__nv_bfloat168*)(&smem[idx]);
++      if (idx < SMEM_ELEMS) {
++        l = *(__nv_bfloat168*)(&smem[idx]);
++      } else {
++        __nv_bfloat168 raw = *(__nv_bfloat168*)(&block_logit_ptr[idx]);
++        #pragma unroll
++        for (int k = 0; k < VEC_WIDTH; k++) {
++          l[k] = __float2bfloat16(safe_tanh(__bfloat162float(raw[k]), cap));
++        }
++      }
+     }
+     #pragma unroll
+     for (int k = 0; k < VEC_WIDTH; k++) {
+@@ -226,12 +259,12 @@
+   if (threadIdx.x == 0) {
+     float total_loss = 0.0f;
+     for (int k = 0; k < n_predict; k++) {
+-      int64_t target_idx = blockIdx.x + k;
++      int64_t target_idx = (int64_t)blockIdx.x + k;
+       if (target_idx < batch_size) {
+         float weight = mtp_weights[k];
+         int64_t target = targets[target_idx];
+         if (target >= 0 && target < VOCAB_SIZE) {
+-          float z_target = cap * __bfloat162float(smem[target]);
++          float z_target = cap * load_tanh_scalar(smem, block_logit_ptr, target, cap);
+           total_loss += weight * (lse - z_target);
+         }
+       }
+@@ -245,13 +278,24 @@
+     S_w += mtp_weights[i];
+   }
+ 
++  int64_t row_offset = (int64_t)blockIdx.x * VOCAB_SIZE;
++
+   #pragma unroll 4
+   for (int i = 0; i < NUM_LOADS; i++) {
+     int idx = i * BLOCK_SIZE * VEC_WIDTH + threadIdx.x * VEC_WIDTH;
+     __nv_fp8_e5m28 result;
+ 
+     if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+-      __nv_bfloat168 ts = *(__nv_bfloat168*)(&smem[idx]);
++      __nv_bfloat168 ts;
++      if (idx < SMEM_ELEMS) {
++        ts = *(__nv_bfloat168*)(&smem[idx]);
++      } else {
++        __nv_bfloat168 raw = *(__nv_bfloat168*)(&block_logit_ptr[idx]);
++        #pragma unroll
++        for (int j = 0; j < VEC_WIDTH; j++) {
++          ts[j] = __float2bfloat16(safe_tanh(__bfloat162float(raw[j]), cap));
++        }
++      }
+       #pragma unroll
+       for (int j = 0; j < VEC_WIDTH; j++) {
+         float t = __bfloat162float(ts[j]);
+@@ -266,38 +310,39 @@
+         auto result_tmp = f32_to_fp8_e5m2(grad_x);
+         result[j] = *reinterpret_cast<__nv_fp8_e5m2*>(&result_tmp);
+       }
+-      *(__nv_fp8_e5m28*)(&grad_input[blockIdx.x * VOCAB_SIZE + idx]) = result;
++      *(__nv_fp8_e5m28*)(&grad_input[row_offset + idx]) = result;
+     }
+   }
+ 
+   __syncthreads();
+ 
+-  if (threadIdx.x < n_predict && blockIdx.x + threadIdx.x < batch_size) {
++  if (threadIdx.x < n_predict && (int64_t)blockIdx.x + threadIdx.x < batch_size) {
+     int i = threadIdx.x;
+-    int64_t target = targets[blockIdx.x + i];
+-
+-    float t = __bfloat162float(smem[target]);
+-    float z = cap * t;
+-    float p = __expf(z - lse);
++    int64_t target = targets[(int64_t)blockIdx.x + i];
++    if (target >= 0 && target < VOCAB_SIZE) {
++      float t = load_tanh_scalar(smem, block_logit_ptr, target, cap);
++      float z = cap * t;
++      float p = __expf(z - lse);
+ 
+-    float term1 = S_w * p;
+-    float term2 = 0.0f;
++      float term1 = S_w * p;
++      float term2 = 0.0f;
+ 
+-    #pragma unroll
+-    for (int k = 0; k < 3; k++) {
+-      int64_t target_idx = blockIdx.x + k;
+-      if (target_idx < batch_size && k < n_predict) {
+-        if (targets[target_idx] == target) {
+-          term2 += mtp_weights[k];
++      #pragma unroll
++      for (int k = 0; k < 3; k++) {
++        int64_t target_idx = (int64_t)blockIdx.x + k;
++        if (target_idx < batch_size && k < n_predict) {
++          if (targets[target_idx] == target) {
++            term2 += mtp_weights[k];
++          }
+         }
+       }
+-    }
+ 
+-    float grad_z = term1 - term2;
+-    float grad_x = grad_scale * (1.0f / grad_s) * grad_z * (1.0f - t * t);
+-    auto result_tmp = f32_to_fp8_e5m2(grad_x);
+-    auto result = *reinterpret_cast<__nv_fp8_e5m2*>(&result_tmp);
+-    grad_input[blockIdx.x * VOCAB_SIZE + target] = result;
++      float grad_z = term1 - term2;
++      float grad_x = grad_scale * (1.0f / grad_s) * grad_z * (1.0f - t * t);
++      auto result_tmp = f32_to_fp8_e5m2(grad_x);
++      auto result = *reinterpret_cast<__nv_fp8_e5m2*>(&result_tmp);
++      grad_input[row_offset + target] = result;
++    }
+   }
+ }
+ """
+@@ -306,10 +351,10 @@
+     CE_KERNEL_DECLS + CE_KERNEL_SOURCE,
+     "ce_fwd_bwd_kernel",
+     compute_capability="90",
+-    cuda_include_dirs=["/usr/local/cuda/include/"],
++    cuda_include_dirs=[os.path.join(os.environ.get("CUDA_HOME") or "/usr/local/cuda", "include")],
+     nvcc_options=["-lineinfo", "--use_fast_math"],
+ )
+-ce_fwd_bwd_kernel.set_shared_memory_config(CE_KERNEL_VOCAB_SIZE * 2)
++ce_fwd_bwd_kernel.set_shared_memory_config(CE_KERNEL_SMEM_ELEMS * 2)
+ 
+ @torch.library.custom_op("nanogpt::ce_fwd_bwd", mutates_args={"losses", "grad_input"})
+ def ce_fwd_bwd(
+@@ -330,15 +375,16 @@
+         (CE_KERNEL_BLOCK_SIZE, 1, 1),
+         (logits, targets, mtp_weights, losses, grad_input,
+          n_rows, n_predict, cap, grad_s, grad_scale),
+-        shared_mem=CE_KERNEL_VOCAB_SIZE * 2,
++        shared_mem=CE_KERNEL_SMEM_ELEMS * 2,
+     )
+ 
+ class FusedSoftcappedCrossEntropy(torch.autograd.Function):
+     @staticmethod
+     def forward(ctx, x, targets, mtp_weights, lm_head_weight, x_s, w_s, grad_s, grad_scale, cap=15.0):
+-
+-        x_f8 = x.div(x_s).to(torch.float8_e4m3fn)
+-        w_f8 = lm_head_weight.div(w_s).to(torch.float8_e4m3fn)
++        # nanotb port change (6): saturating clamp to [-448, 448] before .to(float8_e4m3fn) so values
++        # past static scale (e.g. |lm_head_weight| > 1.6 on skewed Marin tokens) saturate instead of NaN.
++        x_f8 = x.div(x_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
++        w_f8 = lm_head_weight.div(w_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+ 
+         w_f8_col_major = w_f8.T.contiguous().T
+ 
+@@ -357,7 +403,6 @@
+         n_predict = mtp_weights.shape[0]
+ 
+         losses = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
+-        lse = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
+ 
+         logits = logits.contiguous()
+         targets = targets.contiguous()
+@@ -368,16 +413,15 @@
+         ce_fwd_bwd(logits, targets, mtp_weights, losses, grad_input,
+              n_rows, n_predict, cap, grad_s, grad_scale)
+ 
+-        ctx.save_for_backward(logits, targets, mtp_weights, lse, x, lm_head_weight, x_f8, w_f8, grad_input)
+-        ctx.params = (cap, x_s, w_s, grad_s)
++        ctx.save_for_backward(x_f8, w_f8, grad_input)
++        ctx.params = (x_s, w_s, grad_s)
+         return losses
+ 
+     @staticmethod
+     def backward(ctx, grad_output):
+-        logits, targets, mtp_weights, lse, x, lm_head_weight, x_f8, w_f8, grad_input = ctx.saved_tensors
+-        _, x_s, w_s, grad_s = ctx.params
+-        n_rows, n_cols = logits.shape
+-        n_predict = mtp_weights.shape[0]
++        x_f8, w_f8, grad_input = ctx.saved_tensors
++        x_s, w_s, grad_s = ctx.params
++        n_rows, n_cols = grad_input.shape
+ 
+         grad_output = grad_output.contiguous()
+ 
+--- orig_train.py
++++ train.py
+@@ -29,17 +29,28 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
+ import torch.distributed as dist
+-import wandb
++try:  # nanotb compat: optional wandb (no-op if uninstalled; offline by default)
++    os.environ.setdefault("WANDB_MODE", "offline")
++    import wandb
++except ImportError:
++    class wandb:
++        class _Run:
++            def __init__(self): self.summary = {}
++            def log(self, *a, **kw): pass
++            def log_code(self, *a, **kw): pass
++            def finish(self, *a, **kw): pass
++        init = staticmethod(lambda *a, **kw: wandb._Run())
+ import numpy as np
+ 
+-import tiktoken
++from nanotb import clock  # nanotb port change (3): the judge's training clock
++import nanotb_common as NC  # nanotb port changes (1), (2), (4): nanotb data files, Marin vocab, checkpoint saving
+ 
+ # Bind this rank to its GPU *before* importing cuda_kernels: that module compiles the
+ # fused CE CUDA kernel at import time, and torch.cuda._compile_kernel binds the
+ # resulting function to whatever CUDA context is current. Without this, every rank
+ # compiles against cuda:0, and non-zero ranks later hit "CUDA error: invalid resource
+ # handle" when launching the kernel on their own device.
+-if "LOCAL_RANK" in os.environ:
++if "LOCAL_RANK" in os.environ and torch.cuda.is_available():
+     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+ 
+ # Custom CUDA/Triton kernels (fused fp8 softcapped CE with MTP). Imported here, after the
+@@ -53,7 +64,7 @@
+ # =============================================================================
+ 
+ parser = argparse.ArgumentParser(description="Train GPT model")
+-parser.add_argument("--device-batch-size", type=int, default=32)
++parser.add_argument("--device-batch-size", type=int, default=1)  # nanotb 32K lock + compat (6): 1 x 32768/GPU (grad_accum=2) keeps 524,288 tok/step without OOMing 80GB H100
+ parser.add_argument("--num-epochs", type=int, default=15)
+ parser.add_argument("--patience", type=int, default=-1)
+ parser.add_argument("--run-name", type=str, default=None,
+@@ -126,6 +137,10 @@
+                     help="MTP: number of future tokens predicted from each position (1 = plain next-token).")
+ parser.add_argument("--mtp-anneal-frac", type=float, default=0.66,
+                     help="Fraction of training over which the extra MTP heads decay to zero weight.")
++# nanotb port change (1): the judge passes --data/--out/--seed; every hyperparameter above keeps the record's default
++parser.add_argument("--data", type=str, required=True)
++parser.add_argument("--out", type=str, required=True)
++parser.add_argument("--seed", type=int, default=0)
+ args = parser.parse_args()
+ 
+ # Resolve output path
+@@ -152,12 +167,12 @@
+     if args.min_iterations > NUM_ITERATIONS:
+         raise ValueError("--min-iterations must be <= --num-iterations")
+ DEPTH = args.n_layer
+-MAX_SEQ_LEN = 2048
++MAX_SEQ_LEN = NC.CONTEXT_32K  # nanotb 32K lock (was 2048)
+ WINDOW_PATTERN = "SSSL"
+ TOTAL_BATCH_SIZE = args.total_batch_size
+ EVAL_TOKENS = 10_000_000
+ DATA_DIR = "fineweb_data"
+-BOS_ID = 50256  # <|endoftext|>
++BOS_ID = NC.BOS  # nanotb port change (1): Marin <|begin_of_text|> 128000 (was 50256)
+ RUNS_DIR = "runs"
+ 
+ # Base optimizer hyperparameters
+@@ -264,10 +279,18 @@
+     )
+ 
+ 
++_clock_sec = None  # nanotb time-aware schedule: synced rank-0 clock total after each step
++
++def _clock_progress(it, total_steps):
++    b = clock.init().budget
++    ct = clock.total() if _clock_sec is None else _clock_sec
++    return min(1.0, max(0.0, it / max(1, total_steps), (ct / b) if b > 0 else 0.0))
++
++
+ def get_scheduled_iterations(schedule, step, total_steps):
+     if total_steps <= 0:
+         return schedule.stages[-1].iterations
+-    frac = min(max(step / total_steps, 0.0), 1.0)
++    frac = _clock_progress(step, total_steps)  # nanotb time-aware schedule
+     for stage in schedule.stages:
+         if frac < stage.end_frac or stage is schedule.stages[-1]:
+             return stage.iterations
+@@ -497,6 +520,27 @@
+         return x @ self.weight.type_as(x)
+ 
+ 
++@torch._dynamo.disable
++def _eval_softcapped_ce(x, targets, lm_head, vocab_size, loss_reduction):
++    """nanotb compat (6): row-chunked fp32 softcapped CE for eval so (B*T, 128256) never OOMs or overflows 32-bit Inductor indexing."""
++    x_flat = x.reshape(-1, x.size(-1))
++    t_flat = targets.reshape(-1)
++    n_tok = x_flat.size(0)
++    losses = torch.empty(n_tok, dtype=torch.float32, device=x.device)
++    chunk = 2048
++    for s in range(0, n_tok, chunk):
++        e = min(s + chunk, n_tok)
++        lg = lm_head(x_flat[s:e])[..., :vocab_size].float()
++        lg = 15 * torch.tanh(lg / 15)
++        losses[s:e] = F.cross_entropy(lg, t_flat[s:e], ignore_index=-1, reduction='none')
++    if loss_reduction == 'none':
++        return losses
++    mask = t_flat != -1
++    if loss_reduction == 'sum':
++        return losses[mask].sum()
++    return losses[mask].mean()
++
++
+ class GPT(nn.Module):
+     def __init__(self, config, pad_vocab_size_to=64):
+         super().__init__()
+@@ -568,7 +612,8 @@
+ 
+     def _compute_window_sizes(self, config):
+         pattern = config.window_pattern.upper()
+-        long_w, short_w = config.sequence_len, config.sequence_len // 2
++        # nanotb 32K lock: every attention window (long and short) is 32,768 tokens (full causal over 32K)
++        long_w, short_w = config.sequence_len, config.sequence_len
+         char_to_w = {"L": (long_w, 0), "S": (short_w, 0)}
+         sizes = [char_to_w[pattern[i % len(pattern)]] for i in range(config.n_layer)]
+         sizes[-1] = (long_w, 0)  # final layer always full context
+@@ -738,9 +783,7 @@
+             # validation loss/bpb stay on the true next-token objective.
+             if self.training and mtp_weights is not None:
+                 return self._mtp_loss(x, targets, mtp_weights)
+-            logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+-            logits = 15 * torch.tanh(logits / 15)  # softcap
+-            return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
++            return _eval_softcapped_ce(x, targets, self.lm_head, self.config.vocab_size, loss_reduction)
+         logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+         logits = 15 * torch.tanh(logits / 15)  # softcap
+         return logits
+@@ -949,6 +992,57 @@
+ # Dataloader: BOS-aligned best-fit packing
+ # =============================================================================
+ 
++TRAIN_TOKENS = 100_000_000  # slowrun tiny rule (prepare_data.py --train_tokens)
++VAL_TOKENS = 10_000_000     # prepare_data.py --val_tokens
++
++
++def _nanotb_docs(split_dir):
++    """nanotb port change (1) + 32K lock: train takes whole sessions in np.random.default_rng(0).permutation(N)
++    order up to 100M tokens (NC.slowrun_subset); dev takes the first 10M tokens of dev/tokens.bin. Sessions longer
++    than 32,768 tokens are split into consecutive <= 32,768-token chunks (NC.chunk_offsets; no token dropped, BOS
++    128000 only at session starts)."""
++    data, split = os.path.dirname(os.path.abspath(split_dir)), os.path.basename(os.path.abspath(split_dir))
++    toks = NC.load_tokens(data, split)
++    offs = NC.load_offsets(data, split)
++    if split == "train":
++        sel = offs[NC.slowrun_subset(offs, TRAIN_TOKENS)]
++        seed = 43  # prepare_data.py TRAIN_SHUFFLE_SEED
++    else:
++        keep = offs[:, 0] < VAL_TOKENS
++        sel = offs[keep].copy()
++        sel[:, 1] = np.minimum(sel[:, 1], VAL_TOKENS)
++        seed = 42  # prepare_data.py VAL_SHUFFLE_SEED
++    chks = NC.chunk_offsets(sel, NC.CONTEXT_32K)
++    docs = [torch.from_numpy(np.asarray(toks[a:b], dtype=np.int64)) for a, b in chks.tolist() if b > a]
++    print0(f"nanotb data {split}: {len(sel):,} sessions -> {len(docs):,} chunks, {sum(t.numel() for t in docs):,} tokens")
++    return docs, seed
++
++
++def _marin_token_bytes(tok_path):
++    """UTF-8 byte length of each Marin token (ByteLevel BPE; BOS/EOS count 0 bytes, as EOT did)."""
++    from tokenizers import Tokenizer
++    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
++    cs = bs[:]
++    n = 0
++    for c in range(256):
++        if c not in bs:
++            bs.append(c)
++            cs.append(256 + n)
++            n += 1
++    u2b = {chr(c): b for b, c in zip(bs, cs)}
++    tok = Tokenizer.from_file(tok_path)
++    special = {t["id"]: t["content"] for t in json.load(open(tok_path, encoding="utf-8")).get("added_tokens", [])}
++    out = []
++    for i in range(NC.VOCAB):
++        if i in (NC.BOS, NC.EOS):
++            out.append(0)
++        elif i in special:
++            out.append(len(special[i].encode("utf-8")))
++        else:
++            out.append(len(bytes(u2b[ch] for ch in tok.id_to_token(i))))
++    return out
++
++
+ class DataLoader:
+     """Loads flat tokens + chunks into batches.
+ 
+@@ -958,15 +1052,18 @@
+     """
+ 
+     def __init__(self, filepath, B, T, device="cuda", *, doc_shuffle=False):
+-        data = torch.load(filepath, weights_only=True)
+-        all_tokens = data["tokens"].long()
+-        raw_doc_starts = data["doc_starts"].long()
+-        bos_id = int(data["bos_id"])
+-        assert bos_id == BOS_ID, f"data bos_id {bos_id} != expected {BOS_ID}"
+-
+-        doc_ends = torch.cat([raw_doc_starts[1:], torch.tensor([all_tokens.numel()])])
+-        self.doc_tokens = [all_tokens[s:e] for s, e in zip(raw_doc_starts.tolist(), doc_ends.tolist())]
+-        self.default_shuffle_seed = data["seq_shuffle_seed"]
++        if os.path.isdir(filepath):  # nanotb port change (1): build document/chunk list from tokens.bin + offsets.npy
++            self.doc_tokens, self.default_shuffle_seed = _nanotb_docs(filepath)
++        else:
++            data = torch.load(filepath, weights_only=True)
++            all_tokens = data["tokens"].long()
++            raw_doc_starts = data["doc_starts"].long()
++            bos_id = int(data["bos_id"])
++            assert bos_id == BOS_ID, f"data bos_id {bos_id} != expected {BOS_ID}"
++
++            doc_ends = torch.cat([raw_doc_starts[1:], torch.tensor([all_tokens.numel()])])
++            self.doc_tokens = [all_tokens[s:e] for s, e in zip(raw_doc_starts.tolist(), doc_ends.tolist())]
++            self.default_shuffle_seed = data["seq_shuffle_seed"]
+ 
+         _, rank, _, world_size = get_dist_info()
+         self.rank = rank
+@@ -1024,6 +1121,11 @@
+         self.pos += 1
+         return batch[:, :-1].contiguous(), batch[:, 1:].contiguous(), self.epoch
+ 
++    def advance_to_epoch(self, target_epoch):  # nanotb time-aware schedule: map per-epoch reshuffle onto clock progress
++        while self.epoch < target_epoch:
++            self._next_epoch()
++        return next(self)
++
+ # =============================================================================
+ # Loss evaluation
+ # =============================================================================
+@@ -1109,16 +1211,17 @@
+ # Compute init
+ ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+ master_process = ddp_rank == 0
+-torch.manual_seed(42)
++torch.manual_seed(42 + args.seed)  # nanotb: --seed 0 keeps the record's seed 42
+ 
+ if ddp and torch.cuda.is_available():
+     device = torch.device("cuda", ddp_local_rank)
+     torch.cuda.set_device(device)
+-    torch.cuda.manual_seed(42)
++    torch.cuda.manual_seed(42 + args.seed)
+     dist.init_process_group(backend="nccl", device_id=device)
+     dist.barrier()
+ else:
+     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
++clock.init(args.out)  # nanotb port change (3): init after init_process_group so world_size=8 is recorded
+ 
+ device_type = device.type
+ autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
+@@ -1202,18 +1305,10 @@
+ print0(f"  run_dir={run_dir}")
+ print0(f"-----------------------")
+ 
+-# Load GPT-2 tokenizer and compute token_bytes for BPB evaluation
+-encoder = tiktoken.get_encoding("gpt2")
+-vocab_size = encoder.n_vocab  # 50257
++# nanotb port change (2): Marin tokenizer (vocab 128256) in place of GPT-2; token_bytes for validation BPB
++vocab_size = NC.VOCAB
+ print0(f"Vocab size: {vocab_size:,}")
+-
+-eot_id = encoder._special_tokens['<|endoftext|>']
+-token_bytes_list = []
+-for i in range(vocab_size):
+-    if i == eot_id:
+-        token_bytes_list.append(0)
+-    else:
+-        token_bytes_list.append(len(encoder.decode_single_token_bytes(i)))
++token_bytes_list = _marin_token_bytes(NC.data_tokenizer(args.data))
+ token_bytes = torch.tensor(token_bytes_list, dtype=torch.int32, device=device)
+ 
+ # Build model
+@@ -1257,8 +1352,8 @@
+ optimizer = model.setup_optimizer()
+ 
+ # Dataloaders
+-_train_path = args.input_bin if args.input_bin else os.path.join(DATA_DIR, "fineweb_train.pt")
+-_val_path = args.input_val_bin if args.input_val_bin else os.path.join(DATA_DIR, "fineweb_val.pt")
++_train_path = args.input_bin if args.input_bin else os.path.join(args.data, "train")  # nanotb port change (1)
++_val_path = args.input_val_bin if args.input_val_bin else os.path.join(args.data, "dev")  # validation on Flash dev
+ train_loader = DataLoader(_train_path, args.device_batch_size, MAX_SEQ_LEN, device=device, doc_shuffle=not args.no_doc_shuffle)
+ build_val_loader = lambda: DataLoader(_val_path, args.device_batch_size, MAX_SEQ_LEN, device=device)
+ TOKENS_PER_EPOCH = train_loader.total_tokens
+@@ -1289,16 +1384,18 @@
+ 
+ 
+ def get_lr_multiplier(it):
++    s = _clock_progress(it, num_train_steps) * num_train_steps
+     warmup = round(WARMUP_RATIO * num_train_steps)
+     warmdown = round(WARMDOWN_RATIO * num_train_steps)
+-    if warmup > 0 and it < warmup: return (it + 1) / warmup
+-    elif warmdown <= 0 or it <= num_train_steps - warmdown: return 1.0
++    if warmup > 0 and s < warmup: return (s + 1) / warmup
++    elif warmdown <= 0 or s <= num_train_steps - warmdown: return 1.0
+     else:
+-        progress = (num_train_steps - it) / warmdown
++        progress = (num_train_steps - s) / warmdown
+         return progress + (1 - progress) * FINAL_LR_FRAC
+ 
+ def get_muon_momentum(it):
+-    return (1 - min(it / 300, 1)) * 0.85 + min(it / 300, 1) * 0.95
++    s = _clock_progress(it, num_train_steps) * num_train_steps
++    return (1 - min(s / 300, 1)) * 0.85 + min(s / 300, 1) * 0.95
+ 
+ def get_mtp_weights(it):
+     """Per-offset MTP loss weights at optimizer step `it`.
+@@ -1311,7 +1408,7 @@
+     n = max(1, min(args.mtp_predict, len(MTP_START_WEIGHTS)))
+     w = [1.0]
+     if n > 1:
+-        f = min(1.0, it / max(1, num_train_steps))
++        f = _clock_progress(it, num_train_steps)
+         A = args.mtp_anneal_frac
+         for k in range(1, n):
+             seg_start = (n - 1 - k) / (n - 1) * A
+@@ -1325,6 +1422,30 @@
+             w.append(MTP_START_WEIGHTS[k] * frac)
+     return torch.tensor(w, device=device, dtype=torch.float32)
+ 
++def get_wd(it):
++    s = _clock_progress(it, num_train_steps) * num_train_steps
++    return float(np.interp(s,
++        [0, wd_phase1_end_step, wd_phase2_end_step, num_train_steps],
++        [args.weight_decay, args.weight_decay, args.wd_mid, args.wd_end]))
++
++def get_ema_beta(p_now, p_prev):
++    dp = max(p_now - p_prev, args.update_ema_every / max(1, num_train_steps))
++    return args.ema_decay_per_epoch ** (dp * args.num_epochs) if args.update_ema_every > 0 else 0.0
++
++def get_scheduled_lrm(it):
++    lrm = get_lr_multiplier(it)
++    s = _clock_progress(it, num_train_steps) * num_train_steps
++    if _swa_start_step >= 0 and s >= _swa_start_step:
++        cycle_pos = steps_per_epoch if s >= num_train_steps else (s - _swa_start_step) % steps_per_epoch
++        swa_base = max(lrm, 0.05)
++        lrm = 0.05 + (swa_base - 0.05) * (1 + math.cos(math.pi * cycle_pos / steps_per_epoch)) / 2
++    return lrm
++
++def get_progress_epoch(p, go=True, data_epoch=1):
++    if not go or data_epoch > args.num_epochs:
++        return args.num_epochs + 1
++    return min(max(data_epoch, int(p * args.num_epochs) + 1), args.num_epochs)
++
+ # Training loop
+ step = 0
+ min_val_bpb = float("inf")
+@@ -1335,6 +1456,8 @@
+ eval_steps = EVAL_TOKENS // (args.device_batch_size * MAX_SEQ_LEN * ddp_world_size)
+ param_ema_beta = args.ema_decay_per_epoch ** (args.update_ema_every / steps_per_epoch) if args.update_ema_every > 0 else 0
+ ema_params = [torch.zeros_like(p) for p in model.parameters()] if args.update_ema_every > 0 else None
++_ema_last_p = -args.update_ema_every / max(1, num_train_steps)
++_ema_weight = 0.0
+ 
+ wall_clock_start = time.time()
+ _swa_start_step = (num_train_steps - args.swa_last_epochs * steps_per_epoch) if args.swa_last_epochs > 0 else -1
+@@ -1388,6 +1511,7 @@
+     min_val_loss = val_loss
+ model.train()
+ 
++_train_curve = []  # nanotb port change (9): keep GPU loss tensors per step; write train_curve.jsonl after loop
+ while current_epoch <= args.num_epochs:
+     next_num_iterations = get_scheduled_iterations(
+         ITERATION_SCHEDULE, step, num_train_steps
+@@ -1400,14 +1524,16 @@
+         active_expected_num_iterations = next_expected_num_iterations
+         print0(
+             f"\n=== Recurrent iterations -> {active_num_iterations} "
+-            f"at step {step} ({100 * step / num_train_steps:.2f}%, "
++            f"at step {step} ({100 * _clock_progress(step, num_train_steps):.2f}%, "
+             f"epoch {current_epoch}) ==="
+         )
+ 
+     # Training step
+     synchronize()
+     t0 = time.time()
++    clock.start()
+     mtp_w = get_mtp_weights(step)  # same weights across the grad-accum micro-steps
++    _micro_losses = []
+     for micro_step in range(grad_accum_steps):
+         with autocast_ctx:
+             # MTP path returns per-token weighted loss (B*T,); mean() reduces it as
+@@ -1416,23 +1542,17 @@
+             # offsets anneal to zero.
+             loss = model(x, y, num_iterations=active_num_iterations, mtp_weights=mtp_w).mean()
+         train_loss = loss.detach()
++        _micro_losses.append(train_loss)
+         (loss / grad_accum_steps).backward()
+         x, y, epoch = next(train_loader)
+ 
+     # Update optimizer
+-    lrm = get_lr_multiplier(step)
+-    # SWA: cosine-cycle LR in final epochs for diverse checkpoints to average
+-    if _swa_start_step >= 0 and step >= _swa_start_step:
+-        cycle_pos = (step - _swa_start_step) % steps_per_epoch
+-        swa_base = max(lrm, 0.05)
+-        lrm = 0.05 + (swa_base - 0.05) * (1 + math.cos(math.pi * cycle_pos / steps_per_epoch)) / 2
++    lrm = get_scheduled_lrm(step)
+     # WD schedule:
+     #   [0, wd_phase1_end_step]:              hold at weight_decay
+     #   [wd_phase1_end_step, wd_phase2_end_step]: decay to wd_mid
+     #   [wd_phase2_end_step, num_train_steps]:    ramp up to wd_end
+-    wd = np.interp(step,
+-        [0, wd_phase1_end_step, wd_phase2_end_step, num_train_steps],
+-        [args.weight_decay, args.weight_decay, args.wd_mid, args.wd_end])
++    wd = get_wd(step)
+     # Convert to a scale factor;
+     # groups with weight_decay=0.0 (scalar params) correctly stay at zero.
+     wd_scale = wd / args.weight_decay if args.weight_decay > 0 else 0.0
+@@ -1446,10 +1566,23 @@
+     optimizer.step()
+     model.zero_grad(set_to_none=True)
+     if ema_params is not None and step % args.update_ema_every == 0:
+-        torch._foreach_lerp_(ema_params, list(model.parameters()), 1 - param_ema_beta)
++        _p_ema = _clock_progress(step, num_train_steps)
++        _beta_ema = get_ema_beta(_p_ema, _ema_last_p)
++        _ema_last_p = _p_ema
++        _ema_weight = _beta_ema * _ema_weight + (1.0 - _beta_ema)
++        torch._foreach_lerp_(ema_params, list(model.parameters()), 1 - _beta_ema)
+     train_loss_f = train_loss.item()
+     synchronize()
+     dt = time.time() - t0
++    go = clock.stop()
++    if ddp:  # nanotb time-aware schedule: broadcast rank 0 clock total so all ranks share identical progress
++        _ct = torch.tensor([clock.total()], dtype=torch.float64, device=device)
++        dist.broadcast(_ct, src=0)
++        _clock_sec = _ct.item()
++    else:
++        _clock_sec = clock.total()
++    if master_process:
++        _train_curve.append((clock.steps(), clock.total(), sum(_micro_losses) / len(_micro_losses)))
+ 
+     step += 1
+ 
+@@ -1457,7 +1590,7 @@
+     ema_beta = 0.9
+     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f
+     debiased = smooth_train_loss / (1 - ema_beta**step)
+-    pct = 100 * step / target_iterations
++    pct = 100 * _clock_progress(step, num_train_steps)
+     tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
+     active_flops_per_token = schedule_flops_per_token[active_num_iterations]
+     mfu = 100 * active_flops_per_token * TOTAL_BATCH_SIZE / dt / (gpu_peak_flops * ddp_world_size)
+@@ -1466,7 +1599,7 @@
+     steps_done = step - 3
+     eta_str = f" | eta: {(target_iterations - step) * total_training_time / steps_done / 60:.1f}m" if steps_done > 0 else ""
+     train_backprop_iterations = min(TRAIN_BACKPROP_ITERATIONS, active_num_iterations)
+-    print0(f"step {step:05d} ({pct:.2f}%) | loss: {debiased:.6f} | dt: {dt*1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | iters: {active_num_iterations}{eta_str}")
++    print0(f"step {step:05d} ({pct:.2f}%) | loss: {debiased:.6f} | lrm: {lrm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | iters: {active_num_iterations}{eta_str}")
+     wandb_run.log({
+         "step": step,
+         "train/loss": debiased,
+@@ -1481,8 +1614,9 @@
+         epoch_tensor = torch.tensor([epoch], dtype=torch.long, device=device)
+         dist.all_reduce(epoch_tensor, op=dist.ReduceOp.MAX)
+         epoch = epoch_tensor.item()
++    epoch = get_progress_epoch(_clock_progress(step, num_train_steps), go=go, data_epoch=epoch)
+ 
+-    # Epoch boundary: evaluate when the dataloader advances to a new epoch
++    # Epoch boundary: evaluate when progress advances to a new epoch
+     if epoch != current_epoch:
+         model.eval()
+         val_loader = build_val_loader()
+@@ -1528,6 +1662,8 @@
+                     break
+ 
+         model.train()
++        if go and epoch <= args.num_epochs and train_loader.epoch < epoch:
++            x, y, _ = train_loader.advance_to_epoch(epoch)
+         current_epoch = epoch
+ 
+     if args.max_train_steps > 0 and step >= args.max_train_steps:
+@@ -1538,11 +1674,18 @@
+     if step == 1:
+         gc.collect(); gc.freeze(); gc.disable()
+ 
++    if not go:  # nanotb clock: the 900 s (15 min) cap of the tiny track is spent
++        print0(f"nanotb clock: budget spent after step {step} (epoch {current_epoch}/{args.num_epochs})")
++        break
++
++if master_process:
++    for _st, _ts, _ls in _train_curve:  # nanotb port change (9): write per-step train_curve.jsonl after loop
++        NC.log_train_point(args.out, _st, _ls, train_seconds=_ts)
++
+ # Final EMA evaluation
+ if ema_params is not None:
+-    ema_updates = step // args.update_ema_every
+-    if ema_updates > 0:
+-        correction = 1.0 / (1.0 - param_ema_beta ** ema_updates)
++    if _ema_weight > 0:
++        correction = 1.0 / _ema_weight
+         model.eval()
+         with torch.no_grad():
+             for p, ema in zip(model.parameters(), ema_params):
+@@ -1631,10 +1774,14 @@
+         json.dump(result, f, indent=2)
+     print0(f"Result saved to {result_path}")
+ 
+-# Save final model
++# Save final model (nanotb port change (4): final weights go to --out)
+ if master_process:
+-    print0(f"Saving model to {artifact_model_path}")
+-    torch.save({n: p.data.float().cpu() for n, p in orig_model.named_parameters()}, artifact_model_path)
++    from dataclasses import asdict
++    print0(f"Saving model to {args.out}")
++    NC.save_ckpt(args.out, NC.strip_prefix(orig_model.state_dict()),
++                 dict(gpt_config=asdict(config), steps=clock.steps(), train_seconds=clock.total()),
++                 NC.data_tokenizer(args.data))
++    shutil.rmtree(checkpoints_dir, ignore_errors=True)
+ 
+ print0(f"Min val BPB: {min_val_bpb:.6f} | Min val Loss: {min_val_loss:.6f}")
+ total_wall_time = time.time() - _script_start

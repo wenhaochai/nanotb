@@ -1,0 +1,721 @@
+--- orig_train.py
++++ train.py
+@@ -28,8 +28,20 @@
+ import torch.nn.functional as F
+ import torch.distributed as dist
+ from torch import Tensor
+-import wandb
+-import tiktoken
++try:  # nanotb compat: optional wandb (no-op if uninstalled; offline by default)
++    os.environ.setdefault("WANDB_MODE", "offline")
++    import wandb
++except ImportError:
++    class wandb:
++        class _Run:
++            def __init__(self): self.summary = {}
++            def log(self, *a, **kw): pass
++            def log_code(self, *a, **kw): pass
++            def finish(self, *a, **kw): pass
++        init = staticmethod(lambda *a, **kw: wandb._Run())
++from torch.utils.checkpoint import checkpoint as _grad_ckpt  # nanotb compat (6): activation checkpointing at 32K
++from nanotb import clock  # nanotb port change (3): the judge's training clock
++import nanotb_common as NC  # nanotb port changes (1), (2), (4): nanotb data files, Marin vocab, checkpoint saving
+ 
+ _script_start = time.time()
+ 
+@@ -38,7 +50,7 @@
+ # =============================================================================
+ 
+ parser = argparse.ArgumentParser(description="Train GPT model")
+-parser.add_argument("--device-batch-size", type=int, default=4)
++parser.add_argument("--device-batch-size", type=int, default=1)  # nanotb 32K lock: 1 x 32768/GPU, grad_accum=2 -> 524,288 tok/step
+ parser.add_argument("--num-epochs", type=int, default=11)
+ parser.add_argument("--patience", type=int, default=-1)
+ parser.add_argument("--run-name", type=str, default=None,
+@@ -92,6 +104,10 @@
+                     help="LR for IHA mixing matrices")
+ parser.add_argument("--no-doc-shuffle", action="store_true",
+                     help="Disable per-epoch document reshuffling (still shuffles batch order)")
++# nanotb port change (1): the judge passes --data/--out/--seed; every hyperparameter above keeps the record's default
++parser.add_argument("--data", type=str, required=True)
++parser.add_argument("--out", type=str, required=True)
++parser.add_argument("--seed", type=int, default=0)
+ args = parser.parse_args()
+ 
+ # Resolve output path
+@@ -107,12 +123,12 @@
+ N_EMBD = args.n_embd if args.n_embd is not None else 768
+ N_HEAD = args.n_head if args.n_head is not None else 6
+ HEAD_DIM = N_EMBD // N_HEAD
+-MAX_SEQ_LEN = 2048
++MAX_SEQ_LEN = NC.CONTEXT_32K  # nanotb 32K lock (was 2048)
+ WINDOW_PATTERN = "SSSL"
+ TOTAL_BATCH_SIZE = args.total_batch_size
+ EVAL_TOKENS = 10_000_000
+ DATA_DIR = "fineweb_data"
+-BOS_ID = 50256  # <|endoftext|>
++BOS_ID = NC.BOS  # nanotb port change (1): Marin BOS 128000 (was GPT-2 <|endoftext|> 50256)
+ RUNS_DIR = "runs"
+ 
+ # Base optimizer hyperparameters
+@@ -194,7 +210,7 @@
+             return None
+         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+         from kernels import get_kernel
+-        return get_kernel('varunneal/flash-attention-3').flash_attn_interface
++        return get_kernel('kernels-community/flash-attn3', version=1).flash_attn_interface  # nanotb compat (6): versioned FA3 cached for torch 2.10+cu128 offline
+     except Exception:
+         return None
+ 
+@@ -336,6 +352,50 @@
+         return x
+ 
+ 
++def _softcap_ce_chunk(h_c, t_c, w, vocab_size, logit_cap):
++    lg = F.linear(h_c, w)[..., :vocab_size].float()
++    if logit_cap > 0:
++        lg = logit_cap * torch.tanh(lg / logit_cap)
++    return F.cross_entropy(lg, t_c, ignore_index=-1, reduction="sum")
++
++
++def _chunked_softcap_ce(h, targets, lm_head, vocab_size, logit_cap, chunk=2048):
++    """nanotb compat (6): row-chunked softcap CE so (32768, 128256) heads never OOM 80 GB or overflow 32-bit indexing."""
++    h_flat = h.reshape(-1, h.size(-1))
++    t_flat = targets.reshape(-1)
++    total = torch.zeros((), dtype=torch.float32, device=h.device)
++    for s in range(0, h_flat.size(0), chunk):
++        e = min(s + chunk, h_flat.size(0))
++        total = total + _grad_ckpt(
++            _softcap_ce_chunk, h_flat[s:e], t_flat[s:e], lm_head.weight, vocab_size, logit_cap,
++            use_reentrant=False,
++        )
++    denom = (t_flat != -1).sum().clamp_min(1)
++    return total / denom
++
++
++@torch._dynamo.disable
++def _eval_softcapped_ce(x, targets, lm_head, vocab_size, logit_cap, loss_reduction):
++    """nanotb compat (6): row-chunked fp32 softcapped CE for eval."""
++    x_flat = x.reshape(-1, x.size(-1))
++    t_flat = targets.reshape(-1)
++    n_tok = x_flat.size(0)
++    losses = torch.empty(n_tok, dtype=torch.float32, device=x.device)
++    chunk = 4096
++    for s in range(0, n_tok, chunk):
++        e = min(s + chunk, n_tok)
++        lg = lm_head(x_flat[s:e])[..., :vocab_size].float()
++        if logit_cap > 0:
++            lg = logit_cap * torch.tanh(lg / logit_cap)
++        losses[s:e] = F.cross_entropy(lg, t_flat[s:e], ignore_index=-1, reduction="none")
++    if loss_reduction == "none":
++        return losses
++    mask = t_flat != -1
++    if loss_reduction == "sum":
++        return losses[mask].sum()
++    return losses[mask].mean()
++
++
+ class GPT(nn.Module):
+     def __init__(self, config, pad_vocab_size_to=64):
+         super().__init__()
+@@ -423,7 +483,7 @@
+ 
+     def _compute_window_sizes(self, config):
+         pattern = config.window_pattern.upper()
+-        long_w, short_w = config.sequence_len, config.sequence_len // 2
++        long_w = short_w = config.sequence_len  # nanotb 32K lock (RULE_32K.md): every window = 32,768
+         char_to_w = {"L": (long_w, 0), "S": (short_w, 0)}
+         sizes = [char_to_w[pattern[i % len(pattern)]] for i in range(config.n_layer)]
+         sizes[-1] = (long_w, 0)  # final layer always full context
+@@ -506,6 +566,7 @@
+     def _run_decoder_layers(self, x, x0, encoder_outputs, start, end, T):
+         """Run decoder layers [start, end), with U-Net skip connections."""
+         cos_sin = (self.cos[:, :T], self.sin[:, :T])
++        use_ckpt = self.training and torch.is_grad_enabled()  # nanotb compat (6): checkpoint all blocks at 32K
+         for i in range(start, end):
+             # Encoder layer j connects to decoder layer (n_layer - 1 - j)
+             j = self.config.n_layer - 1 - i
+@@ -513,21 +574,28 @@
+                 x = x + self.skip_weights[i - self.encoder_layers] * encoder_outputs[j]
+             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+             ve = self.ve_projs[str(i)](x0) if str(i) in self.ve_projs else None
+-            x = self.transformer.h[i](x, ve, cos_sin, self.window_sizes[i])
++            if use_ckpt:
++                x = _grad_ckpt(self.transformer.h[i], x, ve, cos_sin, self.window_sizes[i], use_reentrant=False)
++            else:
++                x = self.transformer.h[i](x, ve, cos_sin, self.window_sizes[i])
+         return x
+ 
+-    def forward(self, idx, targets=None, loss_reduction='mean'):
++    def forward(self, idx, targets=None, loss_reduction='mean', return_hidden=False):  # nanotb compat: return_hidden avoids full logits
+         B, T = idx.size()
+         x = norm(self.transformer.wte(idx))
+         x0 = x
+         cos_sin = (self.cos[:, :T], self.sin[:, :T])
++        use_ckpt = self.training and torch.is_grad_enabled()  # nanotb compat (6): checkpoint all blocks at 32K
+ 
+         # Encoder half: run layers and collect outputs for skip connections
+         encoder_outputs = []
+         for i in range(self.encoder_layers):
+             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+             ve = self.ve_projs[str(i)](x0) if str(i) in self.ve_projs else None
+-            x = self.transformer.h[i](x, ve, cos_sin, self.window_sizes[i])
++            if use_ckpt:
++                x = _grad_ckpt(self.transformer.h[i], x, ve, cos_sin, self.window_sizes[i], use_reentrant=False)
++            else:
++                x = self.transformer.h[i](x, ve, cos_sin, self.window_sizes[i])
+             encoder_outputs.append(x)
+ 
+         # Decoder half
+@@ -548,25 +616,24 @@
+                                         dupe[1], self.config.n_layer, T)
+ 
+         x = norm(x)
+-        logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+-        logits = LOGIT_CAP * torch.tanh(logits / LOGIT_CAP) if LOGIT_CAP > 0 else logits
++        if return_hidden:
++            return x
+         if targets is None:
++            logits = self.lm_head(x)[..., :self.config.vocab_size].float()
++            logits = LOGIT_CAP * torch.tanh(logits / LOGIT_CAP) if LOGIT_CAP > 0 else logits
+             return logits
+-        lm_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1),
+-                                  ignore_index=-1, reduction=loss_reduction)
+-        if loss_reduction != 'mean':
+-            return lm_loss
++        if loss_reduction != 'mean' or not self.training:
++            return _eval_softcapped_ce(x, targets, self.lm_head, self.config.vocab_size, LOGIT_CAP, loss_reduction)
++        lm_loss = _chunked_softcap_ce(x, targets, self.lm_head, self.config.vocab_size, LOGIT_CAP)
+         if self.mtp_weight <= 0:
+             return lm_loss, {'lm_loss': lm_loss}
+         mtp_emb = norm(self.transformer.wte(targets[:, :-1].clamp(min=0)))
+         combined = self.mtp_proj(torch.cat([x[:, :-1], mtp_emb], dim=-1))
+         mT = combined.size(1)
+-        mtp_out = norm(self.mtp_block(combined, None, (self.cos[:, :mT], self.sin[:, :mT]), (-1, -1)))
+-        mtp_logits = self.lm_head(mtp_out)[..., :self.config.vocab_size].float()
+-        if LOGIT_CAP > 0:
+-            mtp_logits = LOGIT_CAP * torch.tanh(mtp_logits / LOGIT_CAP)
+-        mtp_loss = F.cross_entropy(mtp_logits.view(-1, mtp_logits.size(-1)),
+-                                   targets[:, 1:].reshape(-1), ignore_index=-1)
++        mtp_cos_sin = (self.cos[:, :mT], self.sin[:, :mT])
++        mtp_h = _grad_ckpt(self.mtp_block, combined, None, mtp_cos_sin, (-1, -1), use_reentrant=False) if use_ckpt else self.mtp_block(combined, None, mtp_cos_sin, (-1, -1))  # nanotb compat (6): checkpoint MTP block at 32K
++        mtp_out = norm(mtp_h)
++        mtp_loss = _chunked_softcap_ce(mtp_out, targets[:, 1:], self.lm_head, self.config.vocab_size, LOGIT_CAP)
+         loss = lm_loss + self.mtp_weight * mtp_loss
+         return loss, {'lm_loss': lm_loss, 'mtp_loss': mtp_loss}
+ 
+@@ -754,6 +821,56 @@
+ # Dataloader: BOS-aligned best-fit packing
+ # =============================================================================
+ 
++TRAIN_TOKENS = 100_000_000  # slowrun 100M-token rule (prepare_data.py --train_tokens)
++VAL_TOKENS = 10_000_000     # prepare_data.py --val_tokens
++
++
++def _nanotb_docs(split_dir):
++    """nanotb port change (1) + 32K lock: train selects whole sessions in rng(0) permutation order up to 100M tokens
++    (NC.slowrun_subset); dev takes the first 10M tokens of dev/tokens.bin. Sessions > 32,768 tokens are split into
++    consecutive <= 32,768 chunks (NC.chunk_offsets; zero tokens dropped, BOS 128000 only at session starts)."""
++    data, split = os.path.dirname(os.path.abspath(split_dir)), os.path.basename(os.path.abspath(split_dir))
++    toks = NC.load_tokens(data, split)
++    offs = NC.load_offsets(data, split)
++    if split == "train":
++        sel = offs[NC.slowrun_subset(offs, TRAIN_TOKENS)]
++        seed = 43
++    else:
++        keep = offs[offs[:, 0] < VAL_TOKENS].copy()
++        keep[:, 1] = np.minimum(keep[:, 1], VAL_TOKENS)
++        sel = keep
++        seed = 42
++    chks = NC.chunk_offsets(sel, NC.CONTEXT_32K)
++    docs = [torch.from_numpy(np.asarray(toks[a:b], dtype=np.int64)) for a, b in chks.tolist() if b > a]
++    print0(f"nanotb data {split}: {len(sel):,} sessions -> {len(docs):,} chunks, {sum(t.numel() for t in docs):,} tokens")
++    return docs, seed
++
++
++def _marin_token_bytes(tok_path):
++    """UTF-8 byte length of each Marin token (ByteLevel BPE; BOS/EOS count 0 bytes, as EOT did)."""
++    from tokenizers import Tokenizer
++    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
++    cs = bs[:]
++    n = 0
++    for c in range(256):
++        if c not in bs:
++            bs.append(c)
++            cs.append(256 + n)
++            n += 1
++    u2b = {chr(c): b for b, c in zip(bs, cs)}
++    tok = Tokenizer.from_file(tok_path)
++    special = {t["id"]: t["content"] for t in json.load(open(tok_path, encoding="utf-8")).get("added_tokens", [])}
++    out = []
++    for i in range(NC.VOCAB):
++        if i in (NC.BOS, NC.EOS):
++            out.append(0)
++        elif i in special:
++            out.append(len(special[i].encode("utf-8")))
++        else:
++            out.append(len(bytes(u2b[ch] for ch in tok.id_to_token(i))))
++    return out
++
++
+ class DataLoader:
+     """Loads flat tokens , chunks into batches.
+ 
+@@ -765,15 +882,18 @@
+     """
+ 
+     def __init__(self, filepath, B, T, device="cuda", doc_shuffle=False):
+-        data = torch.load(filepath, weights_only=True)
+-        all_tokens = data["tokens"].long()
+-        raw_doc_starts = data["doc_starts"].long()
+-        bos_id = int(data["bos_id"])
+-        assert bos_id == BOS_ID, f"data bos_id {bos_id} != expected {BOS_ID}"
+-
+-        doc_ends = torch.cat([raw_doc_starts[1:], torch.tensor([all_tokens.numel()])])
+-        self.doc_tokens = [all_tokens[s:e] for s, e in zip(raw_doc_starts.tolist(), doc_ends.tolist())]
+-        self.default_shuffle_seed = data["seq_shuffle_seed"]
++        if os.path.isdir(filepath):  # nanotb port change (1): build document/chunk list from tokens.bin + offsets.npy
++            self.doc_tokens, self.default_shuffle_seed = _nanotb_docs(filepath)
++        else:
++            data = torch.load(filepath, weights_only=True)
++            all_tokens = data["tokens"].long()
++            raw_doc_starts = data["doc_starts"].long()
++            bos_id = int(data["bos_id"])
++            assert bos_id == BOS_ID, f"data bos_id {bos_id} != expected {BOS_ID}"
++
++            doc_ends = torch.cat([raw_doc_starts[1:], torch.tensor([all_tokens.numel()])])
++            self.doc_tokens = [all_tokens[s:e] for s, e in zip(raw_doc_starts.tolist(), doc_ends.tolist())]
++            self.default_shuffle_seed = data["seq_shuffle_seed"]
+ 
+         _, rank, _, world_size = get_dist_info()
+         self.rank = rank
+@@ -824,6 +944,10 @@
+             g.manual_seed(self.epoch)
+             self.rank_data = self.rank_data[torch.randperm(self.num_steps, generator=g)]
+ 
++    def advance_to_epoch(self, target_epoch):  # nanotb time-aware schedule: map per-epoch reshuffle onto clock progress p
++        while self.epoch < target_epoch:
++            self._next_epoch()
++
+     def __next__(self):
+         if self.pos >= self.num_steps:
+             self._next_epoch()
+@@ -891,17 +1015,29 @@
+     batch_target_probs = torch.zeros(steps, BT, dtype=torch.float32, device=dev)
+ 
+     # Checkpoint-outer, batch-inner: each checkpoint loaded exactly once
+-    for path, w in zip(ckpt_paths, weights):
++    saved_dupe = (orig_model._dupe_layers, getattr(orig_model, "_dupe_loops", 0))
++    for entry, w in zip(ckpt_paths, weights):
++        path, dl, loops = entry if isinstance(entry, tuple) else (entry, orig_model._dupe_layers, getattr(orig_model, "_dupe_loops", 0))
+         ckpt = torch.load(path, map_location="cpu", weights_only=True)
+         load_state_dict_into_model(orig_model, ckpt)
+         del ckpt
++        orig_model._dupe_layers = dl
++        orig_model._dupe_loops = loops
+         for i, (x, y) in enumerate(zip(all_x, all_y)):
+-            y_flat = y.view(-1).to(dev)
++            y_flat = y.view(-1).to(dev).clamp_min(0)
+             with autocast_ctx:
+-                logits = eval_model(x.to(dev))
+-            probs = torch.softmax(logits.view(BT, V).float(), dim=-1)
+-            tgt   = probs[torch.arange(BT, device=dev), y_flat.clamp_min(0)]
++                h_flat = orig_model(x.to(dev), return_hidden=True).reshape(BT, -1)
++            # nanotb compat (6): row-chunked softmax avoids 16.8 GB logits + 16.8 GB probs at 32K x 128256
++            tgt = torch.empty(BT, dtype=torch.float32, device=dev)
++            for s in range(0, BT, 4096):
++                e = min(s + 4096, BT)
++                lg = orig_model.lm_head(h_flat[s:e])[..., :V].float()
++                if LOGIT_CAP > 0:
++                    lg = LOGIT_CAP * torch.tanh(lg / LOGIT_CAP)
++                probs = torch.softmax(lg, dim=-1)
++                tgt[s:e] = probs[torch.arange(e - s, device=dev), y_flat[s:e]]
+             batch_target_probs[i].add_(tgt, alpha=w)
++    orig_model._dupe_layers, orig_model._dupe_loops = saved_dupe
+ 
+     # Compute metrics from accumulated target probs using running totals
+     total_nats   = torch.tensor(0.0, dtype=torch.float64, device=dev)
+@@ -939,16 +1075,17 @@
+ # Compute init
+ ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+ master_process = ddp_rank == 0
+-torch.manual_seed(42)
++torch.manual_seed(42 + args.seed)  # nanotb: --seed 0 keeps the record's seed 42
+ 
+ if ddp and torch.cuda.is_available():
+     device = torch.device("cuda", ddp_local_rank)
+     torch.cuda.set_device(device)
+-    torch.cuda.manual_seed(42)
++    torch.cuda.manual_seed(42 + args.seed)
+     dist.init_process_group(backend="nccl", device_id=device)
+     dist.barrier()
+ else:
+     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
++clock.init(args.out)  # nanotb port change (3): init after init_process_group so world_size=8 is recorded
+ 
+ device_type = device.type
+ autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
+@@ -1015,18 +1152,10 @@
+     print0(f"  iha=True, iha_lr={args.iha_lr}")
+ print0(f"-----------------------")
+ 
+-# Load GPT-2 tokenizer and compute token_bytes for BPB evaluation
+-encoder = tiktoken.get_encoding("gpt2")
+-vocab_size = encoder.n_vocab  # 50257
++# nanotb port change (2): Marin tokenizer (vocab 128256) in place of GPT-2; token_bytes for validation BPB
++vocab_size = NC.VOCAB
+ print0(f"Vocab size: {vocab_size:,}")
+-
+-eot_id = encoder._special_tokens['<|endoftext|>']
+-token_bytes_list = []
+-for i in range(vocab_size):
+-    if i == eot_id:
+-        token_bytes_list.append(0)
+-    else:
+-        token_bytes_list.append(len(encoder.decode_single_token_bytes(i)))
++token_bytes_list = _marin_token_bytes(NC.data_tokenizer(args.data))
+ token_bytes = torch.tensor(token_bytes_list, dtype=torch.int32, device=device)
+ 
+ # Build model
+@@ -1049,14 +1178,17 @@
+ 
+ # Compile
+ orig_model = model
+-model = torch.compile(model, dynamic=False)
++for _blk in orig_model.transformer.h:  # nanotb compat: per-block compile keeps outer checkpoint eager so FA3/MLP activations free per layer
++    _blk.compile(dynamic=False)
++if getattr(orig_model, "mtp_block", None) is not None:
++    orig_model.mtp_block.compile(dynamic=False)
+ 
+ # Optimizer
+ optimizer = model.setup_optimizer()
+ 
+ # Dataloaders
+-_train_path = args.input_bin if args.input_bin else os.path.join(DATA_DIR, "fineweb_train.pt")
+-_val_path = args.input_val_bin if args.input_val_bin else os.path.join(DATA_DIR, "fineweb_val.pt")
++_train_path = args.input_bin if args.input_bin else os.path.join(args.data, "train")  # nanotb port change (1)
++_val_path = args.input_val_bin if args.input_val_bin else os.path.join(args.data, "dev")  # validation on Flash dev
+ train_loader = DataLoader(_train_path, args.device_batch_size, MAX_SEQ_LEN, device=device, doc_shuffle=not args.no_doc_shuffle)
+ build_val_loader = lambda: DataLoader(_val_path, args.device_batch_size, MAX_SEQ_LEN, device=device)
+ TOKENS_PER_EPOCH = train_loader.total_tokens
+@@ -1072,23 +1204,47 @@
+ print0(f"Eval set: {EVAL_TOKENS:,} tokens")
+ 
+ # Schedulers
++_clock_budget = clock.budget_seconds()  # nanotb time-aware schedule: p = max(step / num_iterations, clock.total() / budget)
++_sync_clock_total = None
++
++def _clock_progress(it):
++    t = _sync_clock_total if (ddp and _sync_clock_total is not None) else clock.total()
++    step_p = it / num_iterations if num_iterations > 0 else 0.0
++    time_p = t / _clock_budget if _clock_budget > 0 else 0.0
++    return min(1.0, max(0.0, max(step_p, time_p)))
++
+ def get_lr_multiplier(it):
++    eff_it = _clock_progress(it) * num_iterations
+     warmup = round(WARMUP_RATIO * num_iterations)
+     warmdown = round(WARMDOWN_RATIO * num_iterations)
+-    if it < warmup: return (it + 1) / warmup
+-    elif it <= num_iterations - warmdown: return 1.0
++    if eff_it < warmup: return (eff_it + 1) / warmup
++    elif eff_it <= num_iterations - warmdown: return 1.0
+     else:
+-        progress = (num_iterations - it) / warmdown
++        progress = max(0.0, (num_iterations - eff_it) / warmdown)
+         return progress + (1 - progress) * FINAL_LR_FRAC
+ 
+ def get_muon_momentum(it):
+-    return (1 - min(it / 300, 1)) * 0.85 + min(it / 300, 1) * 0.95
++    frac = min(_clock_progress(it) * num_iterations / 300, 1.0)
++    return (1 - frac) * 0.85 + frac * 0.95
+ 
+ steps_per_epoch = num_iterations / args.num_epochs
+ _swa_start_step = (num_iterations - args.swa_last_epochs * steps_per_epoch) if args.swa_last_epochs > 0 else -1
+ 
++def get_swa_lr_multiplier(it):  # nanotb time-aware schedule: SWA cosine cycle mapped onto progress p
++    lrm = get_lr_multiplier(it)
++    if args.swa_last_epochs > 0:
++        p = _clock_progress(it)
++        swa_start_frac = 1.0 - args.swa_last_epochs / args.num_epochs
++        if p >= swa_start_frac:
++            cycle_frac = 1.0 if p >= 1.0 else ((p - swa_start_frac) * args.num_epochs) % 1.0
++            swa_base = max(lrm, 0.05)
++            lrm = 0.05 + (swa_base - 0.05) * (1 + math.cos(math.pi * cycle_frac)) / 2
++    return lrm
++
+ # Training loop
+ step = 0
++val_bpb = float("inf")
++val_loss = float("inf")
+ min_val_bpb = float("inf")
+ min_val_loss = float("inf")
+ epochs_without_improvement = 0
+@@ -1099,16 +1255,19 @@
+ eval_steps = EVAL_TOKENS // (args.device_batch_size * MAX_SEQ_LEN * ddp_world_size)
+ dupe_active = False
+ 
+-late_checkpoint_paths = []  # paths to saved epoch checkpoints for logit averaging
++late_checkpoint_paths = []  # (path, dupe_layers, dupe_loops) entries for logit averaging
+ logit_avg_count = args.logit_avg
++_logit_avg_is_tmp = args.logit_avg_dir == "logit_avg_ckpts"
++_logit_avg_dir = os.path.join(args.out, "_logit_avg_ckpts") if _logit_avg_is_tmp else args.logit_avg_dir
+ if logit_avg_count > 0 and master_process:
+-    os.makedirs(args.logit_avg_dir, exist_ok=True)
++    os.makedirs(_logit_avg_dir, exist_ok=True)
+ if logit_avg_count > 0:
+-    print0(f"Logit averaging: saving last {logit_avg_count} epoch checkpoints to {args.logit_avg_dir}/")
++    print0(f"Logit averaging: saving last {logit_avg_count} epoch checkpoints to {_logit_avg_dir}/")
+ 
++_run_in_train_val = (args.patience >= 0) or bool(args.save_result)  # nanotb: skip redundant unclocked dev evals when patience=-1
+ if args.eval_logit_avg:
+     print0("--eval-logit-avg set: skipping training, loading checkpoints from disk.")
+-else:
++elif _run_in_train_val:
+     # Initial val evaluation
+     model.eval()
+     val_loader = build_val_loader()
+@@ -1119,12 +1278,16 @@
+     min_val_bpb = val_bpb
+     min_val_loss = val_loss
+     model.train()
++else:
++    model.train()
+ 
++_train_curve = []  # nanotb port change (9): record GPU training loss (nats/token) per step
+ while not args.eval_logit_avg and current_epoch <= args.num_epochs:
+-    if not dupe_active and current_epoch >= args.dupe_start_epoch:
+-        print0(f"\n=== Enabling dupe-layers at epoch {current_epoch} ===")
++    _sched_epoch = min(args.num_epochs, int(_clock_progress(step) * args.num_epochs) + 1)  # nanotb time-aware schedule
++    if not dupe_active and _sched_epoch >= args.dupe_start_epoch:
++        print0(f"\n=== Enabling dupe-layers at epoch {_sched_epoch} ===")
+         orig_model.set_dupe_layers(args.dupe_layers_start, args.dupe_layers_end, args.dupe_loops)
+-        model = torch.compile(orig_model, dynamic=False)
++        model = orig_model  # nanotb compat: blocks compiled in-place
+         # model = orig_model # replace compile with this line for eager mode
+         dupe_active = True
+         timing_start_step = step + 4  # skip dupe recompile + 3 warmup steps
+@@ -1133,20 +1296,22 @@
+     # Training step
+     synchronize()
+     t0 = time.time()
++    clock.start()  # nanotb port change (3): clock each optimizer step
++    if _sched_epoch > train_loader.epoch:  # nanotb time-aware schedule: per-epoch reshuffle at p = e/E
++        train_loader.advance_to_epoch(_sched_epoch)
++        x, y, epoch = next(train_loader)
++    _micro_lm_losses = []
+     for micro_step in range(grad_accum_steps):
+         with autocast_ctx:
+             loss, metrics = model(x, y)
+         train_loss = loss.detach()
++        _micro_lm_losses.append(metrics["lm_loss"].detach())
+         (loss / grad_accum_steps).backward()
+         x, y, epoch = next(train_loader)
++    _step_lm_loss = sum(_micro_lm_losses) / len(_micro_lm_losses)
+ 
+     # Update optimizer
+-    lrm = get_lr_multiplier(step)
+-    # SWA: cosine-cycle LR in final epochs for diverse checkpoints to average
+-    if _swa_start_step >= 0 and step >= _swa_start_step:
+-        cycle_pos = (step - _swa_start_step) % steps_per_epoch
+-        swa_base = max(lrm, 0.05)
+-        lrm = 0.05 + (swa_base - 0.05) * (1 + math.cos(math.pi * cycle_pos / steps_per_epoch)) / 2
++    lrm = get_swa_lr_multiplier(step)
+     for group in optimizer.param_groups:
+         group["lr"] = group["initial_lr"] * lrm
+         if group['kind'] == 'muon':
+@@ -1156,8 +1321,15 @@
+     train_loss_f = train_loss.item()
+     synchronize()
+     dt = time.time() - t0
++    go = clock.stop()
++    if ddp:  # nanotb time-aware schedule: synchronize rank-0 clock total across ranks
++        _t_sync = torch.tensor([clock.total()], dtype=torch.float64, device=device)
++        dist.broadcast(_t_sync, src=0)
++        _sync_clock_total = float(_t_sync.item())
+ 
+     step += 1
++    if master_process:
++        _train_curve.append((step, clock.total(), _step_lm_loss))
+ 
+     # Logging
+     ema_beta = 0.9
+@@ -1175,79 +1347,94 @@
+     wandb_run.log({"step": step, "train/loss": debiased, "train/mfu": mfu,
+                    **{f"train/{k}": v.item() for k, v in metrics.items()}})
+ 
+-    # Synchronize epoch across ranks (different ranks may exhaust data at different steps)
+-    if ddp:
+-        epoch_tensor = torch.tensor([epoch], dtype=torch.long, device=device)
+-        dist.all_reduce(epoch_tensor, op=dist.ReduceOp.MAX)
+-        epoch = epoch_tensor.item()
++    # nanotb time-aware schedule: map epoch boundaries onto effective progress p in [e/E, (e+1)/E)
++    _p_after = _clock_progress(step)
++    if not go or step >= num_iterations:
++        epoch = args.num_epochs + 1
++    else:
++        epoch = max(current_epoch, min(args.num_epochs, int(_p_after * args.num_epochs) + 1))
+ 
+     # Epoch boundary: evaluate when the dataloader advances to a new epoch
+     if epoch != current_epoch:
+-        model.eval()
+-        val_loader = build_val_loader()
+-        with autocast_ctx:
+-            val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+-        print0(f"Step {step:05d} | Epoch {current_epoch} | Val BPB: {val_bpb:.6f} | Val Loss: {val_loss:.6f}")
+-        wandb_run.log({"step": step, "epoch": current_epoch, "val/bpb": val_bpb, "val/loss": val_loss})
+-        # Early stopping
+-        if val_bpb < min_val_bpb:
+-            min_val_bpb = val_bpb
+-            min_val_loss = val_loss
+-            epochs_without_improvement = 0
+-        else:
+-            epochs_without_improvement += 1
+-            if args.patience >= 0 and epochs_without_improvement >= args.patience:
+-                print0(f"Early stopping: no improvement for {args.patience} epoch(s)")
+-                break
++        if _run_in_train_val:
++            model.eval()
++            val_loader = build_val_loader()
++            with autocast_ctx:
++                val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
++            print0(f"Step {step:05d} | Epoch {current_epoch} | Val BPB: {val_bpb:.6f} | Val Loss: {val_loss:.6f}")
++            wandb_run.log({"step": step, "epoch": current_epoch, "val/bpb": val_bpb, "val/loss": val_loss})
++            # Early stopping
++            if val_bpb < min_val_bpb:
++                min_val_bpb = val_bpb
++                min_val_loss = val_loss
++                epochs_without_improvement = 0
++            else:
++                epochs_without_improvement += 1
++                if args.patience >= 0 and epochs_without_improvement >= args.patience:
++                    print0(f"Early stopping: no improvement for {args.patience} epoch(s)")
++                    break
++            model.train()
+         # Save checkpoint to disk for logit averaging
+         if logit_avg_count > 0:
+-            ckpt_path = os.path.join(args.logit_avg_dir, f"epoch_{current_epoch:03d}.pt")
++            ckpt_path = os.path.join(_logit_avg_dir, f"epoch_{current_epoch:03d}.pt")
+             if master_process:
+-                ckpt = {name: p.data.float().cpu() for name, p in orig_model.named_parameters()}
++                ckpt = {
++                    name: (p.data.bfloat16().cpu() if p.ndim == 2 and p.numel() >= 4096 else p.data.float().cpu())
++                    for name, p in orig_model.named_parameters()
++                    if not name.startswith(("mtp_proj.", "mtp_block."))
++                }
+                 torch.save(ckpt, ckpt_path)
+                 del ckpt
+-            late_checkpoint_paths.append(ckpt_path)
++            late_checkpoint_paths.append((ckpt_path, orig_model._dupe_layers, getattr(orig_model, "_dupe_loops", 0)))
+             if len(late_checkpoint_paths) > logit_avg_count:
+-                old = late_checkpoint_paths.pop(0)
++                old, _, _ = late_checkpoint_paths.pop(0)
+                 if master_process and os.path.exists(old):
+                     os.remove(old)
++            if ddp:
++                dist.barrier()
+             print0(f"  Saved checkpoint {ckpt_path} ({len(late_checkpoint_paths)}/{logit_avg_count})")
+ 
+-        model.train()
+-        # Update num_iterations estimate now that we know real steps per epoch
+-        # steps_per_epoch = step // current_epoch
+-        # num_iterations = steps_per_epoch * args.num_epochs
+-        # print0(f"Epoch {current_epoch} took {steps_per_epoch} steps. Updated estimate: {num_iterations} total steps.")
+         current_epoch = epoch
+ 
+     # GC management
+     if step == 1:
+         gc.collect(); gc.freeze(); gc.disable()
+ 
++    if not go:  # nanotb clock: the 3600 s (1 hour) cap of the limited track is spent
++        print0(f"nanotb clock: budget spent after step {step} (epoch {current_epoch}/{args.num_epochs})")
++        break
++
+ # =============================================================================
+ # Post-training: evaluate checkpoint averages
+ # =============================================================================
+ 
++_final_weights = (
++    {name: p.data.detach().cpu().clone() for name, p in orig_model.named_parameters()
++     if not name.startswith(("mtp_proj.", "mtp_block."))}
++    if master_process else None
++)
++_final_dupe_layers = orig_model._dupe_layers
++_final_dupe_loops = getattr(orig_model, "_dupe_loops", 0)
++
+ # Evaluate logit (probability) average
+-if logit_avg_count > 0:
++if logit_avg_count > 0 and (args.eval_logit_avg or _run_in_train_val):
+     # In eval-only mode, discover checkpoints from disk; otherwise use what was saved during training
+     if args.eval_logit_avg:
+         import glob as _glob
+-        all_disk = sorted(_glob.glob(os.path.join(args.logit_avg_dir, "epoch_*.pt")))
+-        ckpt_paths_for_logit = all_disk[-logit_avg_count:]
++        all_disk = sorted(_glob.glob(os.path.join(_logit_avg_dir, "epoch_*.pt")))
++        ckpt_paths_for_logit = [(p, orig_model._dupe_layers, getattr(orig_model, "_dupe_loops", 0)) for p in all_disk[-logit_avg_count:]]
+     else:
+         ckpt_paths_for_logit = late_checkpoint_paths
+ 
+     if len(ckpt_paths_for_logit) >= 2:
+         n = len(ckpt_paths_for_logit)
+-        print0(f"\n--- Evaluating logit avg ({n} checkpoints: {[os.path.basename(p) for p in ckpt_paths_for_logit]}) ---")
++        print0(f"\n--- Evaluating logit avg ({n} checkpoints: {[os.path.basename(e[0]) for e in ckpt_paths_for_logit]}) ---")
+ 
+-        la_model = torch.compile(orig_model, dynamic=False)
+-        la_model.eval()
++        orig_model.eval()
+ 
+         def _run_mode(label, weights):
+             print0(f"  [{label}] weights: {[f'{w:.3f}' for w in weights]}")
+-            bpb, loss = evaluate_bpb_logit_avg(la_model, ckpt_paths_for_logit, weights, eval_steps)
++            bpb, loss = evaluate_bpb_logit_avg(orig_model, ckpt_paths_for_logit, weights, eval_steps)
+             print0(f"  [{label}] Val BPB: {bpb:.6f} | Val Loss: {loss:.6f}")
+             wandb_run.log({f"logit_avg_{label}/bpb": bpb, f"logit_avg_{label}/loss": loss})
+             return bpb, loss
+@@ -1293,6 +1480,47 @@
+         json.dump(result, f, indent=2)
+     print0(f"Result saved to {_result_out}")
+ 
++# nanotb port changes (4), (9): save final checkpoint bundle and per-step train_curve.jsonl to --out
++if master_process:
++    from dataclasses import asdict
++    os.makedirs(args.out, exist_ok=True)
++    _curve_path = os.path.join(args.out, "train_curve.jsonl")
++    if os.path.exists(_curve_path):
++        os.remove(_curve_path)
++    for _st, _ts, _ls in _train_curve:
++        NC.log_train_point(args.out, _st, _ls, train_seconds=_ts)
++    _meta = dict(
++        gpt_config=asdict(config),
++        steps=clock.steps(),
++        train_seconds=clock.total(),
++        logit_cap=float(LOGIT_CAP),
++        dupe_layers=list(_final_dupe_layers) if _final_dupe_layers is not None else None,
++        dupe_loops=int(_final_dupe_loops),
++    )
++    if logit_avg_count > 0 and len(late_checkpoint_paths) >= 2:
++        _n = len(late_checkpoint_paths)
++        _raw_w = list(range(1, _n + 1))
++        _weighted_w = [w / sum(_raw_w) for w in _raw_w]
++        _la_meta = []
++        for _i, ((_p, _dl, _loops), _w) in enumerate(zip(late_checkpoint_paths, _weighted_w)):
++            _fname = f"logit_avg_{_i}.pt"
++            _dst = os.path.join(args.out, _fname)
++            if _logit_avg_is_tmp:
++                os.replace(_p, _dst)
++            else:
++                shutil.copy2(_p, _dst)
++            _la_meta.append(dict(
++                file=_fname,
++                weight=float(_w),
++                dupe_layers=list(_dl) if _dl is not None else None,
++                dupe_loops=int(_loops),
++            ))
++        _meta["logit_avg"] = _la_meta
++    print0(f"Saving checkpoint bundle to {args.out}")
++    NC.save_ckpt(args.out, _final_weights, _meta, NC.data_tokenizer(args.data))
++    if _logit_avg_is_tmp:
++        shutil.rmtree(_logit_avg_dir, ignore_errors=True)
++
+ total_wall_time = time.time() - _script_start
+ print0(f"Total wall time: {total_wall_time:.2f}s ({total_wall_time/60:.2f}m)")
+ 

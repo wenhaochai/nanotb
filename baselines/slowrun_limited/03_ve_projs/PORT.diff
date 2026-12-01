@@ -1,0 +1,458 @@
+--- orig_train.py
++++ train.py
+@@ -18,20 +18,34 @@
+ from dataclasses import dataclass
+ from contextlib import nullcontext
+ 
++import numpy as np
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ import torch.distributed as dist
++from torch.utils.checkpoint import checkpoint
+ from torch import Tensor
+-import wandb
+-import tiktoken
++try:  # nanotb compat: optional wandb (no-op if uninstalled; offline by default)
++    os.environ.setdefault("WANDB_MODE", "offline")
++    import wandb
++except ImportError:
++    class wandb:
++        class _Run:
++            def __init__(self): self.summary = {}
++            def log(self, *a, **kw): pass
++            def log_code(self, *a, **kw): pass
++            def finish(self, *a, **kw): pass
++        init = staticmethod(lambda *a, **kw: wandb._Run())
++
++from nanotb import clock  # nanotb clock: judge training clock
++import nanotb_common as NC  # nanotb: standard data reader, Marin vocab, checkpoint helpers
+ 
+ # =============================================================================
+ # CLI arguments
+ # =============================================================================
+ 
+ parser = argparse.ArgumentParser(description="Train GPT model")
+-parser.add_argument("--device-batch-size", type=int, default=4)
++parser.add_argument("--device-batch-size", type=int, default=1)  # nanotb 32K lock: 1 x 32768 tok/GPU, grad_accum=2 keeps 524288 tok/step (was 4)
+ parser.add_argument("--num-epochs", type=int, default=12)
+ parser.add_argument("--patience", type=int, default=-1)
+ parser.add_argument("--run", type=str, default=None)
+@@ -49,6 +63,10 @@
+ parser.add_argument("--output_json", type=str, default=None)
+ parser.add_argument("--wandb_group", type=str, default=None)
+ parser.add_argument("--dropout", type=float, default=0.1)
++# nanotb data loader: standard judge CLI arguments
++parser.add_argument("--data", type=str, required=True)
++parser.add_argument("--out", type=str, required=True)
++parser.add_argument("--seed", type=int, default=0)
+ args = parser.parse_args()
+ 
+ # Resolve output path
+@@ -64,7 +82,7 @@
+ N_EMBD = args.n_embd if args.n_embd is not None else 768
+ N_HEAD = args.n_head if args.n_head is not None else 6
+ HEAD_DIM = N_EMBD // N_HEAD
+-MAX_SEQ_LEN = 2048
++MAX_SEQ_LEN = NC.CONTEXT_32K  # nanotb 32K lock: 32768 sequence length (was 2048)
+ WINDOW_PATTERN = "SSSL"
+ TOTAL_BATCH_SIZE = args.total_batch_size
+ EVAL_TOKENS = 10_000_000
+@@ -120,7 +138,7 @@
+             return None
+         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+         from kernels import get_kernel
+-        return get_kernel('varunneal/flash-attention-3').flash_attn_interface
++        return get_kernel('kernels-community/flash-attn3', version=1).flash_attn_interface  # nanotb compat: versioned FA3 kernel for torch 2.10+cu128
+     except Exception:
+         return None
+ 
+@@ -275,7 +293,7 @@
+ 
+     def _compute_window_sizes(self, config):
+         pattern = config.window_pattern.upper()
+-        long_w, short_w = config.sequence_len, config.sequence_len // 2
++        long_w, short_w = config.sequence_len, config.sequence_len  # nanotb 32K lock: full 32768 causal window on all layers
+         char_to_w = {"L": (long_w, 0), "S": (short_w, 0)}
+         sizes = [char_to_w[pattern[i % len(pattern)]] for i in range(config.n_layer)]
+         sizes[-1] = (long_w, 0)  # final layer always full context
+@@ -318,20 +336,37 @@
+             group["initial_lr"] = group["lr"]
+         return optimizer
+ 
++    def _loss_chunk(self, xc, tc):
++        logits = self.lm_head(xc)[..., :self.config.vocab_size].float()
++        logits = 15 * torch.tanh(logits / 15)  # softcap
++        return F.cross_entropy(logits, tc, ignore_index=-1, reduction='none')
++
+     def forward(self, idx, targets=None, loss_reduction='mean'):
+         B, T = idx.size()
+         cos_sin = self.cos[:, :T], self.sin[:, :T]
+         x = norm(self.transformer.wte(idx))
+         x0 = x
++        use_ckpt = self.training and torch.is_grad_enabled()  # nanotb compat: block/head checkpointing fits 30L x 32K on 80 GB H100
+         for i, block in enumerate(self.transformer.h):
+             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+             ve = self.ve_projs[str(i)](x0) if str(i) in self.ve_projs else None
+-            x = block(x, ve, cos_sin, self.window_sizes[i])
++            x = checkpoint(block, x, ve, cos_sin, self.window_sizes[i], use_reentrant=False) if use_ckpt else block(x, ve, cos_sin, self.window_sizes[i])
+         x = norm(x)
++        if targets is not None:  # nanotb compat: 4096-token chunked head CE avoids [32768, 128256] fp32 OOM
++            xf, tf = x.reshape(-1, x.size(-1)), targets.reshape(-1)
++            chunks = [
++                checkpoint(self._loss_chunk, xf[s:s + 2048], tf[s:s + 2048], use_reentrant=False)
++                if use_ckpt else self._loss_chunk(xf[s:s + 2048], tf[s:s + 2048])
++                for s in range(0, xf.size(0), 2048)
++            ]
++            loss_vec = torch.cat(chunks, dim=0)
++            if loss_reduction == 'none':
++                return loss_vec
++            if loss_reduction == 'sum':
++                return loss_vec.sum()
++            return loss_vec.sum() / (tf != -1).sum().clamp_min(1)
+         logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+         logits = 15 * torch.tanh(logits / 15)  # softcap
+-        if targets is not None:
+-            return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+         return logits
+ 
+ # =============================================================================
+@@ -516,23 +551,49 @@
+ # Dataloader: BOS-aligned best-fit packing
+ # =============================================================================
+ 
++TRAIN_TOKENS = 100_000_000  # nanotb data loader: slowrun 100M-token training subset
++VAL_TOKENS = 10_000_000     # nanotb data loader: 10M validation tokens
++
++
++def _nanotb_sequences(split_dir, sequence_size):
++    """nanotb: build prepare_data.py's (T+1)-token sequences from <data>/<split>/{tokens.bin,offsets.npy}."""
++    data, split = os.path.dirname(os.path.abspath(split_dir)), os.path.basename(os.path.abspath(split_dir))
++    toks = NC.load_tokens(data, split)
++    if split == "train":
++        offs = NC.load_offsets(data, split)
++        stream, _ = NC.gather_sessions(toks, offs, NC.slowrun_subset(offs, TRAIN_TOKENS))
++        shuffle_seed = 43
++    else:
++        stream = np.asarray(toks[:VAL_TOKENS], dtype=np.int64)
++        shuffle_seed = 42
++    n = len(stream) // sequence_size
++    seqs = stream[:n * sequence_size].reshape(n, sequence_size).copy()
++    np.random.RandomState(shuffle_seed).shuffle(seqs)
++    print0(f"nanotb data {split}: {len(stream):,} tokens -> {n:,} sequences of {sequence_size}")
++    return torch.from_numpy(seqs).long()
++
++
+ class DataLoader:
+     """Pre-tokenized chunk dataloader. Yields (inputs, targets, epoch) forever."""
+ 
+     def __init__(self, filepath, B, T, device="cuda"):
+-        data = torch.load(filepath, weights_only=True)
+-        chunks = data['chunks']
+-        valid_counts = data['valid_counts']
+-        file_B = data['batch_size']
+-        sequence_size = data['sequence_size']
+-        assert sequence_size == T + 1, f"Data sequence_size {sequence_size} != T+1={T+1}"
+-
+-        # Gather all valid sequences into one tensor
+-        all_seqs = []
+-        for chunk, vc in zip(chunks, valid_counts):
+-            rows = chunk.view(file_B, sequence_size)[:vc]
+-            all_seqs.append(rows)
+-        all_seqs = torch.cat(all_seqs, dim=0).long()  # (N, T+1)
++        if os.path.isdir(filepath):  # nanotb data loader: read tokens.bin + offsets.npy
++            sequence_size = T + 1
++            all_seqs = _nanotb_sequences(filepath, sequence_size)
++        else:
++            data = torch.load(filepath, weights_only=True)
++            chunks = data['chunks']
++            valid_counts = data['valid_counts']
++            file_B = data['batch_size']
++            sequence_size = data['sequence_size']
++            assert sequence_size == T + 1, f"Data sequence_size {sequence_size} != T+1={T+1}"
++
++            # Gather all valid sequences into one tensor
++            all_seqs = []
++            for chunk, vc in zip(chunks, valid_counts):
++                rows = chunk.view(file_B, sequence_size)[:vc]
++                all_seqs.append(rows)
++            all_seqs = torch.cat(all_seqs, dim=0).long()  # (N, T+1)
+ 
+         # DDP sharding: each rank gets every world_size-th batch
+         _, rank, _, world_size = get_dist_info()
+@@ -558,6 +619,13 @@
+         perm = torch.randperm(self.num_steps, generator=g)
+         self.rank_data = self.rank_data[perm]
+ 
++    def advance_to_epoch(self, target_epoch):  # nanotb time-aware schedule: map per-epoch reshuffle onto clock progress p
++        while self.epoch < target_epoch:
++            self.pos = 0
++            self.epoch += 1
++            print0(f"Starting epoch {self.epoch}")
++            self._shuffle()
++
+     def __next__(self):
+         if self.pos >= self.num_steps:
+             self.pos = 0
+@@ -568,6 +636,32 @@
+         self.pos += 1
+         return batch[:, :-1].contiguous(), batch[:, 1:].contiguous(), self.epoch
+         
++def _marin_token_bytes(tok_path):
++    """nanotb vocab: UTF-8 byte length of each Marin token (BOS/EOS count 0 bytes, matching EOT)."""
++    import json as _json
++    from tokenizers import Tokenizer
++    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
++    cs = bs[:]
++    n = 0
++    for c in range(256):
++        if c not in bs:
++            bs.append(c)
++            cs.append(256 + n)
++            n += 1
++    u2b = {chr(c): b for b, c in zip(bs, cs)}
++    tok = Tokenizer.from_file(tok_path)
++    special = {t["id"]: t["content"] for t in _json.load(open(tok_path, encoding="utf-8")).get("added_tokens", [])}
++    out = []
++    for i in range(NC.VOCAB):
++        if i in (NC.BOS, NC.EOS):
++            out.append(0)
++        elif i in special:
++            out.append(len(special[i].encode("utf-8")))
++        else:
++            out.append(len(bytes(u2b[ch] for ch in tok.id_to_token(i))))
++    return out
++
++
+ # =============================================================================
+ # Loss evaluation
+ # =============================================================================
+@@ -608,16 +702,17 @@
+ # Compute init
+ ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+ master_process = ddp_rank == 0
+-torch.manual_seed(42)
++torch.manual_seed(42 + args.seed)  # nanotb: --seed 0 preserves the original seed 42
+ 
+ if ddp and torch.cuda.is_available():
+     device = torch.device("cuda", ddp_local_rank)
+     torch.cuda.set_device(device)
+-    torch.cuda.manual_seed(42)
++    torch.cuda.manual_seed(42 + args.seed)
+     dist.init_process_group(backend="nccl", device_id=device)
+     dist.barrier()
+ else:
+     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
++clock.init(args.out)  # nanotb clock: initialize after init_process_group so world_size=8 is recorded
+ 
+ device_type = device.type
+ autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
+@@ -659,18 +754,10 @@
+ print0(f"  dropout={args.dropout}")
+ print0(f"-----------------------")
+ 
+-# Load GPT-2 tokenizer and compute token_bytes for BPB evaluation
+-encoder = tiktoken.get_encoding("gpt2")
+-vocab_size = encoder.n_vocab  # 50257
++# nanotb vocab: Marin tokenizer (vocab_size = 128256) in place of GPT-2
++vocab_size = NC.VOCAB
+ print0(f"Vocab size: {vocab_size:,}")
+-
+-eot_id = encoder._special_tokens['<|endoftext|>']
+-token_bytes_list = []
+-for i in range(vocab_size):
+-    if i == eot_id:
+-        token_bytes_list.append(0)
+-    else:
+-        token_bytes_list.append(len(encoder.decode_single_token_bytes(i)))
++token_bytes_list = _marin_token_bytes(NC.data_tokenizer(args.data))
+ token_bytes = torch.tensor(token_bytes_list, dtype=torch.int32, device=device)
+ 
+ # Build model
+@@ -691,14 +778,15 @@
+ 
+ # Compile
+ orig_model = model
+-model = torch.compile(model, dynamic=False)
++for _blk in orig_model.transformer.h:  # nanotb compat: per-block compile keeps outer checkpoint eager so FA3/MLP activations free per layer
++    _blk.compile(dynamic=False)
+ 
+ # Optimizer
+ optimizer = model.setup_optimizer()
+ 
+ # Dataloaders
+-_train_path = args.input_bin if args.input_bin else os.path.join(DATA_DIR, "fineweb_train.pt")
+-_val_path = args.input_val_bin if args.input_val_bin else os.path.join(DATA_DIR, "fineweb_val.pt")
++_train_path = args.input_bin if args.input_bin else os.path.join(args.data, "train")  # nanotb data loader
++_val_path = args.input_val_bin if args.input_val_bin else os.path.join(args.data, "dev")  # nanotb data loader
+ train_loader = DataLoader(_train_path, args.device_batch_size, MAX_SEQ_LEN, device=device)
+ build_val_loader = lambda: DataLoader(_val_path, args.device_batch_size, MAX_SEQ_LEN, device=device)
+ TOKENS_PER_EPOCH = train_loader.total_tokens
+@@ -714,17 +802,28 @@
+ print0(f"Eval set: {EVAL_TOKENS:,} tokens")
+ 
+ # Schedulers
++_clock_budget = clock.budget_seconds()  # nanotb time-aware schedule: p = max(step / num_iterations, clock.total() / budget)
++_sync_clock_total = None
++
++def _clock_progress(it):
++    t = _sync_clock_total if (ddp and _sync_clock_total is not None) else clock.total()
++    step_p = it / num_iterations if num_iterations > 0 else 0.0
++    time_p = t / _clock_budget if _clock_budget > 0 else 0.0
++    return min(1.0, max(0.0, max(step_p, time_p)))
++
+ def get_lr_multiplier(it):
++    eff_it = _clock_progress(it) * num_iterations
+     warmup = round(WARMUP_RATIO * num_iterations)
+     warmdown = round(WARMDOWN_RATIO * num_iterations)
+-    if it < warmup: return (it + 1) / warmup
+-    elif it <= num_iterations - warmdown: return 1.0
++    if eff_it < warmup: return (eff_it + 1) / warmup
++    elif eff_it <= num_iterations - warmdown: return 1.0
+     else:
+-        progress = (num_iterations - it) / warmdown
++        progress = max(0.0, (num_iterations - eff_it) / warmdown)
+         return progress + (1 - progress) * FINAL_LR_FRAC
+ 
+ def get_muon_momentum(it):
+-    return (1 - min(it / 300, 1)) * 0.85 + min(it / 300, 1) * 0.95
++    frac = min(_clock_progress(it) * num_iterations / 300, 1.0)
++    return (1 - frac) * 0.85 + frac * 0.95
+ 
+ # Training loop
+ step = 0
+@@ -736,20 +835,30 @@
+ eval_steps = EVAL_TOKENS // (args.device_batch_size * MAX_SEQ_LEN * ddp_world_size)
+ 
+ # Initial val evaluation
+-model.eval()
+-val_loader = build_val_loader()
+-with autocast_ctx:
+-    val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+-print0(f"Step {step:05d} | Val BPB: {val_bpb:.6f} | Val Loss: {val_loss:.6f}")
+-wandb_run.log({"step": step, "val/bpb": val_bpb, "val/loss": val_loss})
+-min_val_bpb = val_bpb
+-min_val_loss = val_loss
++val_bpb = float("inf")
++val_loss = float("inf")
++_run_in_train_val = (args.patience >= 0) or bool(args.save_result)  # nanotb compat: skip redundant unclocked dev evals when patience=-1
++if _run_in_train_val:
++    model.eval()
++    val_loader = build_val_loader()
++    with autocast_ctx:
++        val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
++    print0(f"Step {step:05d} | Val BPB: {val_bpb:.6f} | Val Loss: {val_loss:.6f}")
++    wandb_run.log({"step": step, "val/bpb": val_bpb, "val/loss": val_loss})
++    min_val_bpb = val_bpb
++    min_val_loss = val_loss
+ model.train()
++_train_curve = []  # nanotb training-loss log: (step, train_seconds, loss_tensor) per clocked step
+ 
+ while current_epoch <= args.num_epochs:
++    _sched_epoch = min(args.num_epochs, int(_clock_progress(step) * args.num_epochs) + 1)  # nanotb time-aware schedule
+     # Training step
+     synchronize()
+     t0 = time.time()
++    clock.start()  # nanotb clock: start timed optimizer step
++    if _sched_epoch > train_loader.epoch:  # nanotb time-aware schedule: per-epoch reshuffle at p = e/E
++        train_loader.advance_to_epoch(_sched_epoch)
++        x, y, epoch = next(train_loader)
+     for micro_step in range(grad_accum_steps):
+         with autocast_ctx:
+             loss = model(x, y)
+@@ -768,8 +877,15 @@
+     train_loss_f = train_loss.item()
+     synchronize()
+     dt = time.time() - t0
++    go = clock.stop()  # nanotb clock: stop timed optimizer step
++    if ddp:  # nanotb time-aware schedule: synchronize rank-0 clock total across ranks
++        _t_sync = torch.tensor([clock.total()], dtype=torch.float64, device=device)
++        dist.broadcast(_t_sync, src=0)
++        _sync_clock_total = float(_t_sync.item())
+ 
+     step += 1
++    if master_process:
++        _train_curve.append((step, clock.total(), train_loss))
+ 
+     # Logging
+     ema_beta = 0.9
+@@ -785,30 +901,32 @@
+     print0(f"step {step:05d} ({pct:.2f}%) | loss: {debiased:.6f} | dt: {dt*1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}%{eta_str}")
+     wandb_run.log({"step": step, "train/loss": debiased, "train/mfu": mfu})
+ 
+-    # Synchronize epoch across ranks (different ranks may exhaust data at different steps)
+-    if ddp:
+-        epoch_tensor = torch.tensor([epoch], dtype=torch.long, device=device)
+-        dist.all_reduce(epoch_tensor, op=dist.ReduceOp.MAX)
+-        epoch = epoch_tensor.item()
++    # nanotb time-aware schedule: map epoch boundaries onto effective progress p in [e/E, (e+1)/E)
++    _p_after = _clock_progress(step)
++    if not go or step >= num_iterations:
++        epoch = args.num_epochs + 1
++    else:
++        epoch = max(current_epoch, min(args.num_epochs, int(_p_after * args.num_epochs) + 1))
+ 
+     # Epoch boundary: evaluate when the dataloader advances to a new epoch
+     if epoch != current_epoch:
+-        model.eval()
+-        val_loader = build_val_loader()
+-        with autocast_ctx:
+-            val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+-        print0(f"Step {step:05d} | Epoch {current_epoch} | Val BPB: {val_bpb:.6f} | Val Loss: {val_loss:.6f}")
+-        wandb_run.log({"step": step, "epoch": current_epoch, "val/bpb": val_bpb, "val/loss": val_loss})
+-        # Early stopping
+-        if val_bpb < min_val_bpb:
+-            min_val_bpb = val_bpb
+-            min_val_loss = val_loss
+-            epochs_without_improvement = 0
+-        else:
+-            epochs_without_improvement += 1
+-            if args.patience >= 0 and epochs_without_improvement >= args.patience:
+-                print0(f"Early stopping: no improvement for {args.patience} epoch(s)")
+-                break
++        if _run_in_train_val:
++            model.eval()
++            val_loader = build_val_loader()
++            with autocast_ctx:
++                val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
++            print0(f"Step {step:05d} | Epoch {current_epoch} | Val BPB: {val_bpb:.6f} | Val Loss: {val_loss:.6f}")
++            wandb_run.log({"step": step, "epoch": current_epoch, "val/bpb": val_bpb, "val/loss": val_loss})
++            # Early stopping
++            if val_bpb < min_val_bpb:
++                min_val_bpb = val_bpb
++                min_val_loss = val_loss
++                epochs_without_improvement = 0
++            else:
++                epochs_without_improvement += 1
++                if args.patience >= 0 and epochs_without_improvement >= args.patience:
++                    print0(f"Early stopping: no improvement for {args.patience} epoch(s)")
++                    break
+         model.train()
+         # Update num_iterations estimate now that we know real steps per epoch
+         # steps_per_epoch = step // current_epoch
+@@ -820,6 +938,10 @@
+     if step == 1:
+         gc.collect(); gc.freeze(); gc.disable()
+ 
++    if not go:  # nanotb clock: stop when the 3600 s (1 hour) track budget is spent
++        print0(f"nanotb clock: budget spent after step {step} (epoch {current_epoch}/{args.num_epochs})")
++        break
++
+ # Summary
+ print0(f"Peak memory: {get_max_memory() / 1024 / 1024:.2f} MiB")
+ print0(f"Total training time: {total_training_time/60:.2f}m")
+@@ -843,6 +965,14 @@
+         json.dump(result, f, indent=2)
+     print0(f"Result saved to {args.save_result}")
+ 
++if master_process:  # nanotb save + training-loss log: write train_curve.jsonl and final checkpoint to --out
++    for _s, _ts, _l in _train_curve:
++        NC.log_train_point(args.out, _s, _l, train_seconds=_ts)
++    from dataclasses import asdict
++    NC.save_ckpt(args.out, NC.strip_prefix(orig_model.state_dict()),
++                 dict(gpt_config=asdict(config), steps=clock.steps(), train_seconds=clock.total()),
++                 NC.data_tokenizer(args.data))
++
+ wandb_run.finish()
+ if dist.is_initialized():
+     dist.destroy_process_group()
