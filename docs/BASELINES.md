@@ -12,6 +12,22 @@ Historical ports follow the uniform 32,768-token context lock specified in [`POR
 
 Across four seeds `0..3`, `baselines/qwen3_130m` scores mean Dev AgenticBPB `0.206681` with sample standard deviation `0.001574`.
 
+## Architecture Ablation Baselines (`baselines/arch/`, 9 entries)
+
+All nine entries below hold the tokenizer (`128,256` BPE), sequence length (`32,768` packed per-document tokens), global batch (`16 x 32,768 = 524,288` tokens/step), optimizer (`MuonH` / `AdamH` / `Adam`, `lr_mult = 1.0`), and step budget (`4,959` steps = `2.60B` tokens, `--time_schedule 0`) fixed while varying only the backbone architecture around `~22.8M` non-embedding parameters:
+
+| Track | Record | Architecture | Date | Steps | Clocked (s) | Dev AgenticBPB | Reproduction Command |
+|---|---|---|---|---:|---:|---:|---|
+| `arch` | [`inkling_2_mini_p1`](../baselines/arch/inkling_2_mini_p1/) | Inkling 2 Mini single-pass (`loop_num_passes = 1`, `22.77M` non-emb) | 2026-12-03 | 4959 | 4329.24 | 0.175911 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/inkling_2_mini_p1 --data ./nanotb_data --out ./runs/inkling_2_mini_p1` |
+| `arch` | [`gau_pp_ds`](../baselines/arch/gau_pp_ds/) | GAU++ (`MHGAU` + SwiGLU) + `DualSurface` lexical slice sharing (`22.93M` non-emb) | 2026-12-02 | 4959 | 844.83 | 0.182232 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/gau_pp_ds --data ./nanotb_data --out ./runs/gau_pp_ds` |
+| `arch` | [`gau_pp`](../baselines/arch/gau_pp/) | GAU++ (`MHGAU` + SwiGLU, `22.93M` non-emb) | 2026-12-02 | 4959 | 831.75 | 0.186260 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/gau_pp --data ./nanotb_data --out ./runs/gau_pp` |
+| `arch` | [`inkling_2_mini_p1_nope`](../baselines/arch/inkling_2_mini_p1_nope/) | Inkling 2 Mini single-pass NoPE (no relative lag bias, `21.98M` non-emb) | 2026-12-03 | 4959 | 2480.01 | 0.187686 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/inkling_2_mini_p1_nope --data ./nanotb_data --out ./runs/inkling_2_mini_p1_nope` |
+| `arch` | [`qwen3_plus_value_embeds`](../baselines/arch/qwen3_plus_value_embeds/) | Qwen3 + 5 untied `128,256 x 512` token value embeddings (`22.82M` non-emb, `482.49M` total) | 2026-11-30 | 4959 | 984.29 | 0.196824 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/qwen3_plus_value_embeds --data ./nanotb_data --out ./runs/qwen3_plus_value_embeds` |
+| `arch` | [`qwen3_plus_softcap`](../baselines/arch/qwen3_plus_softcap/) | Qwen3 + `23 * sigmoid((logits + 5) / 7.5)` logit soft-capping (`22.82M` non-emb) | 2026-11-30 | 4959 | 967.48 | 0.198677 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/qwen3_plus_softcap --data ./nanotb_data --out ./runs/qwen3_plus_softcap` |
+| `arch` | [`qwen3_plus_attn_gate`](../baselines/arch/qwen3_plus_attn_gate/) | Qwen3 + sparse per-head sigmoid attention output gate (`22.82M` non-emb) | 2026-11-30 | 4959 | 947.03 | 0.202420 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/qwen3_plus_attn_gate --data ./nanotb_data --out ./runs/qwen3_plus_attn_gate` |
+| `arch` | [`qwen3_plus_unet_skips`](../baselines/arch/qwen3_plus_unet_skips/) | Qwen3 + encoder-to-decoder U-net skip connections (`22.82M` non-emb) | 2026-11-30 | 4959 | 941.97 | 0.203440 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/qwen3_plus_unet_skips --data ./nanotb_data --out ./runs/qwen3_plus_unet_skips` |
+| `arch` | [`qwen3_plus_relu2`](../baselines/arch/qwen3_plus_relu2/) | Qwen3 + iso-parameter `ReLU^2` MLP (`inter = 2,688`, `22.82M` non-emb) | 2026-11-30 | 4959 | 927.53 | 0.206099 | `NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 python -m nanotb.judge --mode train --submission baselines/arch/qwen3_plus_relu2 --data ./nanotb_data --out ./runs/qwen3_plus_relu2` |
+
 ## Historical Record Ports
 
 ### NanoGPT Speedrun Ports (`baselines/speedrun/`, 93 records)

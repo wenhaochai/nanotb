@@ -118,11 +118,12 @@ A submission is a self-contained directory containing `train.py` and `model.py` 
 
 ## Baselines
 
-Historical pretraining recipes from [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt) (NanoGPT speedrun) and [`slowrun`](https://github.com/qlabs-eng/slowrun) (slowrun tiny, limited, and two-hour tracks) are ported under a unified **32,768-token context lock** ([`docs/PORTING_32K.md`](docs/PORTING_32K.md)) alongside a native Qwen3 + MuonH baseline (`154.2M` total parameters, `22.8M` non-embedding). See [`docs/BASELINES.md`](docs/BASELINES.md) for the complete 133-row table of dates, steps, clocked seconds, `dev` AgenticBPB scores, and exact reproduction commands.
+Historical pretraining recipes from [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt) (NanoGPT speedrun) and [`slowrun`](https://github.com/qlabs-eng/slowrun) (slowrun tiny, limited, and two-hour tracks) are ported under a unified **32,768-token context lock** ([`docs/PORTING_32K.md`](docs/PORTING_32K.md)) alongside a native Qwen3 + MuonH baseline (`154.2M` total parameters, `22.8M` non-embedding) and nine controlled iso-parameter architecture-ablation baselines (`4,959` steps, `2.60B` tokens). See [`docs/BASELINES.md`](docs/BASELINES.md) for the complete 142-row table of dates, steps, clocked seconds, `dev` AgenticBPB scores, and exact reproduction commands.
 
 | Entry | Budget Rule | Dev AgenticBPB | Code |
 |---|---|---:|---|
 | Qwen3 + MuonH (`154.2M` total) | 900 s clocked | `0.2052` (seed 0; `0.2067 +/- 0.0016` over 4 seeds) | [`baselines/qwen3_130m/`](baselines/qwen3_130m/) |
+| Architecture ablation baselines (9 entries) | 4,959 steps (`2.60B` tokens) | `0.2061` (`qwen3_plus_relu2`) -> `0.1759` (`inkling_2_mini_p1`, best) | [`baselines/arch/`](baselines/arch/) |
 | NanoGPT speedrun ports (93 records) | Original step count | `0.2885` (`#01`) -> `0.1883` (`#88`, best) | [`baselines/speedrun/`](baselines/speedrun/) |
 | Slowrun tiny ports (15 records) | 900 s clocked, 100M subset | `0.3018` (`#01`) -> `0.2202` (`#13`, best) | [`baselines/slowrun_tiny/`](baselines/slowrun_tiny/) |
 | Slowrun limited ports (20 records) | 3,600 s clocked, 100M subset | `0.3086` (`#01`) -> `0.2649` (`#21`, best) | [`baselines/slowrun_limited/`](baselines/slowrun_limited/) |
@@ -134,6 +135,6 @@ Each staged port passed automated audit gates G1-G6 (matching audited SHA-256, c
 
 ## License and Attribution
 
-Code in this repository is licensed under the [MIT License](LICENSE), with upstream baseline adaptations credited under their respective MIT licenses (`modded-nanogpt` (c) 2024 Keller Jordan, `slowrun` (c) 2025 Q Labs, `nanochat` (c) 2025 Andrej Karpathy, `llm.c` (c) 2024 Andrej Karpathy). Public trajectory data is derived from `nvidia/Open-SWE-Traces` v1.1 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [`DATA_LICENSE.md`](DATA_LICENSE.md) and [`LICENSES/`](LICENSES/) for full attribution notices and repository license tables.
+Code in this repository is licensed under the [MIT License](LICENSE), with upstream baseline adaptations credited under their respective MIT and Apache-2.0 licenses (`modded-nanogpt` (c) 2024 Keller Jordan, `slowrun` (c) 2025 Q Labs, `nanochat` (c) 2025 Andrej Karpathy, `llm.c` (c) 2024 Andrej Karpathy, `NextTransformer` (c) 2026 NextTransformer contributors, and `thinkingmachines/Inkling-2-Mini` / Hugging Face `transformers` `inkling2_loop` under [Apache-2.0](LICENSES/Apache-2.0.txt)). Public trajectory data is derived from `nvidia/Open-SWE-Traces` v1.1 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [`DATA_LICENSE.md`](DATA_LICENSE.md) and [`LICENSES/`](LICENSES/) for full attribution notices and repository license tables.
 
 Built with Meta Llama 3 (default 128,256-vocab tokenizer fetched via `marin-community/marin-tokenizer`; see [`LICENSES/Llama-3-LICENSE.txt`](LICENSES/Llama-3-LICENSE.txt), [`LICENSES/Llama-3-NOTICE.txt`](LICENSES/Llama-3-NOTICE.txt), and the [Meta Llama 3 Acceptable Use Policy](https://llama.meta.com/llama3/use-policy)).

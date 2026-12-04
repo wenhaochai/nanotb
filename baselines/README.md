@@ -15,7 +15,25 @@ Every directory under `baselines/` (except `baselines/common/`) is a self-contai
 
 ---
 
-## 2. Historical Record Ports (`baselines/speedrun/`, `baselines/slowrun_tiny/`, `baselines/slowrun_limited/`, `baselines/slowrun_twohour/`)
+## 2. Iso-Parameter Architecture Ablation Baselines (`baselines/arch/`, 9 entries)
+
+Nine controlled ~130M-scale (`~22.8M` non-embedding parameters, `128,256`-vocab Marin / Llama 3 tokenizer, `32,768` sequence length) architecture-ablation entries sharing the exact `baselines/qwen3_130m` MuonH / AdamH / Adam trainer, `lr_mult = 1.0`, and `4,959`-step (`2.60B`-token) linear-decay schedule:
+
+- **`inkling_2_mini_p1`** (`0.1759` Dev AgenticBPB) and **`inkling_2_mini_p1_nope`** (`0.1877`): single-pass (`loop_num_passes = 1`, 12 physical layers) dense adaptations of Thinking Machines Lab's Inkling 2 Mini with and without its input-conditioned `1,024`-lag relative position bias.
+- **`gau_pp`** (`0.1863`) and **`gau_pp_ds`** (`0.1822`): 6-layer multi-head hybrid GAU (`MHGAU` + `SwiGLU`) trunk from the `nanotb` speedrun autoresearch swarm, without and with `DualSurface` lexical slice sharing.
+- **`qwen3_plus_value_embeds`** (`0.1968`), **`qwen3_plus_softcap`** (`0.1987`), **`qwen3_plus_attn_gate`** (`0.2024`), **`qwen3_plus_unet_skips`** (`0.2034`), and **`qwen3_plus_relu2`** (`0.2061`): single-component additions/replacements from `modded-nanogpt` on top of `baselines/qwen3_130m`.
+
+Run any architecture-ablation entry with:
+```bash
+NANOTB_TRAIN_SECONDS=36000 NANOTB_WALL_SECONDS=38000 \
+    python -m nanotb.judge --mode train \
+    --submission baselines/arch/inkling_2_mini_p1 \
+    --data ./nanotb_data --out ./runs/inkling_2_mini_p1
+```
+
+---
+
+## 3. Historical Record Ports (`baselines/speedrun/`, `baselines/slowrun_tiny/`, `baselines/slowrun_limited/`, `baselines/slowrun_twohour/`)
 
 Historical pretraining records from [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt) and [`slowrun`](https://github.com/qlabs-eng/slowrun) are ported under a unified **32,768-token context lock** (see [`../docs/PORTING_32K.md`](../docs/PORTING_32K.md) for the exact porting rules).
 
@@ -52,11 +70,13 @@ Historical pretraining records from [`modded-nanogpt`](https://github.com/Keller
 
 ---
 
-## 3. Upstream Licenses and Attribution
+## 4. Upstream Licenses and Attribution
 
-Each historical port preserves its upstream source files verbatim as `orig_*` and documents authorship, commit SHA, and adaptation hunks in `PORT.md` and `PORT.diff`:
+Each historical port preserves its upstream source files verbatim as `orig_*` and documents authorship, commit SHA, and adaptation hunks in `PORT.md` and `PORT.diff`; each `baselines/arch/*/` entry documents its upstream sources, authors, license notices, and `# nanotb:` adaptations in `PORT.md`:
 
-- **`modded-nanogpt` (`baselines/speedrun/`):** MIT License, Copyright (c) 2024 Keller Jordan (<https://github.com/KellerJordan/modded-nanogpt>), with individual record contributors credited in each port's `PORT.md`.
+- **`modded-nanogpt` (`baselines/speedrun/`, `baselines/arch/qwen3_plus_*/`):** MIT License, Copyright (c) 2024 Keller Jordan (<https://github.com/KellerJordan/modded-nanogpt>), with individual record contributors credited in each port's `PORT.md`.
 - **`llm.c` (upstream origin of `speedrun/01_2024-10-13_llmc`):** MIT License, Copyright (c) 2024 Andrej Karpathy (<https://github.com/karpathy/llm.c>).
 - **`slowrun` (`baselines/slowrun_tiny/`, `baselines/slowrun_limited/`, `baselines/slowrun_twohour/`):** MIT License, Copyright (c) 2025 Q Labs (<https://github.com/qlabs-eng/slowrun>).
 - **`nanochat` (upstream codebase modified by `slowrun`):** MIT License, Copyright (c) 2025 Andrej Karpathy (<https://github.com/karpathy/nanochat>).
+- **`NextTransformer` (`baselines/arch/inkling_2_mini_p1*/`):** MIT License, Copyright (c) 2026 NextTransformer contributors (<https://github.com/Interactive-Active-AI/NextTransformer>).
+- **`thinkingmachines/Inkling-2-Mini` and Hugging Face `transformers` `inkling2_loop` (`baselines/arch/inkling_2_mini_p1*/`):** Apache License 2.0, Copyright 2026 Thinking Machines Lab, Inc. and the HuggingFace Team (<https://huggingface.co/thinkingmachines/Inkling-2-Mini>, [`../LICENSES/Apache-2.0.txt`](../LICENSES/Apache-2.0.txt)).
